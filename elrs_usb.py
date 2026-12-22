@@ -24,7 +24,7 @@ try:
 except ImportError:
     hid = None  # everything works without it except naming the radio
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
 TRAVEL = HIGH - LOW
@@ -130,42 +130,40 @@ class JumpDetector:
     real movement, however fast, carries on past the readings on either side.
 
     A stick's spring can, though: let go of it and it swings around the centre
-    at 20 to 40 Hz, fading over about half a second. Those swings are not counted.
+    at 20 to 25 Hz, fading over about half a second. Those swings are not counted.
     """
 
     WINDOW = 0.035
-    BOUNCE = 0.8  # how long to allow for the swinging after a release
-    FADE = 3  # the swinging allowed for shrinks by exp(-FADE * seconds)
+    BOUNCE = 1.2  # how long to allow for the swinging after a release
+    FADE = 2.5  # the swinging allowed for shrinks by exp(-FADE * seconds)
 
     def __init__(self):
         self.reset()
 
     def reset(self):
         self.history = deque(maxlen=200)
-        self.held = None  # [side, arrived there, how far out, last seen there]
-        self.released, self.bounce_size, self.released_side = -math.inf, 0, 0
+        self.recent = deque()  # (when, distance from centre) for the last 70 ms
+        self.released, self.bounce_size, self.held_at = -math.inf, 0, 0
+        self.before_release = -math.inf, 0, 0
 
     def watch_for_release(self, when, value, threshold):
-        """Notice a stick that was held to one side snapping back to centre."""
-        offset = value - CENTRE
-        if when - self.released < self.WINDOW and offset * self.released_side > self.bounce_size * 0.85:
-            self.released = -math.inf  # straight back where it was held: that was a jump
-        if self.held:
-            side, arrived, furthest, near = self.held
-            distance = offset * side
-            if distance < furthest * 0.4:
-                if near - arrived >= 0.015 and when - near <= 0.03:
-                    if furthest > self.bounce_limit(when):
-                        self.released, self.bounce_size, self.released_side = when, furthest, side
-                self.held = None
-            elif distance * 0.9 > furthest:
-                self.held = [side, when, distance, when]
-            elif distance >= furthest * 0.9:
-                self.held = [side, arrived, max(furthest, distance), when]
-            elif when - near > 0.03:
-                self.held = [side, near, distance, when]
-        if not self.held and abs(offset) >= threshold * 2:
-            self.held = [1 if offset > 0 else -1, when, abs(offset), when]
+        """Notice a stick that was out to one side snapping back past centre."""
+        now = value - CENTRE
+        while self.recent and when - self.recent[0][0] > 0.07:
+            self.recent.popleft()
+        if when - self.released < 0.022 and now / self.held_at > 0.85:
+            # Straight back to where it was, so that was a jump and not a release.
+            self.released, self.bounce_size, self.held_at = self.before_release
+        furthest = max((offset for _, offset in self.recent), key=abs, default=0)
+        if abs(furthest) >= threshold * 2 and now / furthest <= -0.1:
+            # Out for 15 ms or more means a hand put it there. A jump is shorter.
+            out = [(then, offset) for then, offset in self.recent if offset / furthest >= 0.5]
+            if (out[-1][0] - out[0][0] >= 0.015 and when - out[-1][0] <= 0.035
+                    and out[-1][0] > self.released and abs(furthest) > self.bounce_limit(when)):
+                self.before_release = self.released, self.bounce_size, self.held_at
+                just_before = max((offset for then, offset in out if out[-1][0] - then < 0.012), key=abs)
+                self.released, self.bounce_size, self.held_at = when, abs(furthest), just_before
+        self.recent.append((when, now))
 
     def bounce_limit(self, when):
         """How far from centre the spring could still be swinging the stick."""
@@ -175,6 +173,18 @@ class JumpDetector:
     def is_bounce(self, when, values):
         limit = self.bounce_limit(when - self.WINDOW)
         return all(abs(v - CENTRE) <= limit for v in values)
+
+    def was_heading_there(self, then, arrived, threshold):
+        """Was the stick already moving fast enough to get there by itself?"""
+        before = [(t, v) for t, v in self.history if t <= then + 1e-9]
+        earlier = next(((t, v) for t, v in reversed(before) if then - t >= 0.004), None)
+        if not earlier or then - earlier[0] > self.WINDOW:
+            return False
+        after = next(t for t, _ in self.history if t > then + 1e-9)
+        slope = (before[-1][1] - earlier[1]) / (then - earlier[0])
+        expected = before[-1][1] + slope * (after - then)
+        leap = arrived - before[-1][1]
+        return slope * leap > 0 and abs(leap) < abs(expected - before[-1][1]) + threshold
 
     def add(self, when, value, threshold):
         """Return the size of a jump that has just ended, or 0."""
@@ -188,7 +198,8 @@ class JumpDetector:
                 rose = min(between) - max(before, value)
                 fell = min(before, value) - max(between)
                 if max(rose, fell) >= threshold:
-                    if self.is_bounce(when, [value, *between]):
+                    if self.is_bounce(when, [value, *between]) or self.was_heading_there(
+                            then, between[-1], threshold):
                         break
                     size = max(abs(v - (before + value) / 2) for v in between)
                     break

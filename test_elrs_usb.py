@@ -42,10 +42,10 @@ class Jumps(unittest.TestCase):
         self.assertEqual(count([1000] * 50 + [2000] * 50, 100), 0)
 
     def test_spring_bounce_after_letting_go_is_not_a_jump(self):
-        # Real gimbals swing at 20 to 40 Hz and take up to about half a second to settle.
+        # Real gimbals swing at 20 to 25 Hz and take up to about half a second to settle.
         for rate in (100, 250, 500, 1000):
             for held in (-500, -250, 120, 250, 500):
-                for decay in (8, 12, 30, 80):
+                for decay in (4, 12, 30, 80):
                     for phase in range(5):
                         samples = [1500 + held] * rate
                         for n in range(rate):
@@ -54,6 +54,16 @@ class Jumps(unittest.TestCase):
                             samples.append(round(1500 + held * swing))
                         with self.subTest(rate=rate, held=held, decay=decay, phase=phase):
                             self.assertEqual(count(samples, rate), 0)
+
+    def test_flicking_and_letting_go_is_not_a_jump(self):
+        for rate in (100, 250, 500, 1000):
+            for hertz in (20, 25):
+                samples = [1500] * rate
+                samples += [round(1500 - 480 * (n / rate / 0.12) ** 2) for n in range(int(rate * 0.12))]
+                samples += [round(1500 - 480 * math.exp(-4 * n / rate) * math.cos(2 * math.pi * hertz * n / rate))
+                            for n in range(rate)]
+                with self.subTest(rate=rate, hertz=hertz):
+                    self.assertEqual(count(samples, rate), 0)
 
     def test_spikes_at_a_resting_centre_still_count(self):
         for size in (40, 100, 200):
