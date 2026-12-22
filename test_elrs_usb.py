@@ -7,7 +7,7 @@ import time
 import unittest
 
 import elrs_usb
-from elrs_usb import JumpDetector, Monitor, link_is_lost
+from elrs_usb import JumpDetector, Monitor, Radio, link_is_lost, same_radio
 
 THRESHOLD = elrs_usb.TRAVEL * 0.02
 
@@ -41,10 +41,50 @@ class Jumps(unittest.TestCase):
     def test_a_fast_move_that_stays_is_not_a_jump(self):
         self.assertEqual(count([1000] * 50 + [2000] * 50, 100), 0)
 
+    def test_spring_bounce_after_letting_go_is_not_a_jump(self):
+        # A real gimbal swings at about 25 Hz and settles within about 0.33 s.
+        for rate in (100, 250, 500, 1000):
+            for held in (-500, -250, 120, 250, 500):
+                for decay in (12, 30, 80):
+                    for phase in range(5):
+                        samples = [1500 + held] * rate
+                        for n in range(rate):
+                            t = (n + phase / 5) / rate
+                            swing = math.exp(-t * decay) * math.cos(2 * math.pi * 25 * t)
+                            samples.append(round(1500 + held * swing))
+                        with self.subTest(rate=rate, held=held, decay=decay, phase=phase):
+                            self.assertEqual(count(samples, rate), 0)
+
+    def test_spikes_at_a_resting_centre_still_count(self):
+        for size in (40, 100, 200):
+            samples = [1500] * 500
+            for n in range(50, 500, 50):
+                samples[n] += size
+            self.assertEqual(count(samples, 100), 9)
+
     def test_size(self):
         detector = JumpDetector()
         sizes = [detector.add(n / 100, v, THRESHOLD) for n, v in enumerate([1500, 1500, 1570, 1500])]
         self.assertEqual(sizes, [0, 0, 0, 70])
+
+
+class RadioOnUsb(unittest.TestCase):
+    def test_decode(self):
+        report = bytes(3) + struct.pack("<8H", 0, 1024, 2048, 1024, 0, 0, 0, 0)
+        self.assertEqual(Radio.decode(report)[:4], (988, 1500, 2012, 1500))
+        self.assertIsNone(Radio.decode(b"short"))
+
+    def test_same_radio(self):
+        def wave(n, shift):
+            return 1500 + 400 * math.sin(n / 10 + shift)
+        still = [((1500,) * 8, (1500, 1500, 1500, 1000))] * 60
+        # quad yaw follows the radio's channel 4, slightly late
+        same = [((1500, 1500, 1000, wave(n, 0), 1500, 1500, 1500, 1500),
+                 (1500, 1500, wave(n, -0.03), 1000)) for n in range(60)]
+        other = [((1500,) * 8, quad) for _, quad in same]
+        self.assertIsNone(same_radio(still))
+        self.assertTrue(same_radio(same))
+        self.assertFalse(same_radio(other))
 
 
 class FakeQuad(threading.Thread):

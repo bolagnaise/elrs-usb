@@ -2,7 +2,6 @@ name: Build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -40,14 +39,22 @@ jobs:
           name: ELRS-USB
           path: dist/ELRS-USB.exe
 
+  # Raising VERSION in elrs_usb.py publishes a new release.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     needs: [test, windows]
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: ELRS-USB
-      - run: gh release create "$GITHUB_REF_NAME" ELRS-USB.exe --repo "$GITHUB_REPOSITORY" --title "ELRS USB $GITHUB_REF_NAME" --generate-notes
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - run: |
+          tag="v$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' elrs_usb.py)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag is already released"
+          else
+            gh release create "$tag" ELRS-USB.exe --target "$GITHUB_SHA" --title "ELRS USB $tag" --generate-notes
+          fi

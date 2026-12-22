@@ -19,10 +19,16 @@ from tkinter import filedialog, ttk
 import serial
 from serial.tools import list_ports
 
+try:
+    import hid
+except ImportError:
+    hid = None  # everything works without it except naming the radio
+
 VERSION = "1.0.0"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
 TRAVEL = HIGH - LOW
+CENTRE = 1500
 
 MSP_FC_VARIANT, MSP_SET_ARMING_DISABLED = 2, 99
 MSP_RC, MSP_ANALOG, MSP_STATUS_EX = 105, 110, 150
@@ -122,18 +128,47 @@ class JumpDetector:
 
     A hand can't move a stick out and back within 35 ms, so that is noise. A
     real movement, however fast, carries on past the readings on either side.
+
+    A stick's spring can, though: let go of it and it swings around the centre
+    at about 25 Hz for a third of a second. Those swings are not counted.
     """
 
     WINDOW = 0.035
+    BOUNCE = 0.45  # how long to allow for the swinging after a release
 
     def __init__(self):
-        self.history = deque(maxlen=200)
+        self.reset()
 
     def reset(self):
-        self.history.clear()
+        self.history = deque(maxlen=200)
+        self.held = None  # [side, since, furthest, last time near the furthest]
+        self.bounce_until, self.bounce_size = 0, 0
+
+    def watch_for_release(self, when, value, threshold):
+        """Notice a stick that was held to one side snapping back to centre."""
+        offset = value - CENTRE
+        if self.held:
+            side, since, furthest, near = self.held
+            distance = offset * side
+            if distance < furthest * 0.4:
+                if near - since >= 0.02 and when - near <= 0.06:
+                    self.bounce_size = max(furthest * 0.8,
+                                           self.bounce_size if when < self.bounce_until else 0)
+                    self.bounce_until = when + self.BOUNCE
+                self.held = None
+            else:
+                self.held[2] = max(furthest, distance)
+                if distance >= self.held[2] * 0.9:
+                    self.held[3] = when
+        if not self.held and abs(offset) >= threshold * 2:
+            self.held = [1 if offset > 0 else -1, when, abs(offset), when]
+
+    def is_bounce(self, when, values):
+        return when < self.bounce_until and all(abs(v - CENTRE) <= self.bounce_size for v in values)
 
     def add(self, when, value, threshold):
         """Return the size of a jump that has just ended, or 0."""
+        self.watch_for_release(when, value, threshold)
         size = 0
         between = []
         for then, before in reversed(self.history):
@@ -143,6 +178,8 @@ class JumpDetector:
                 rose = min(between) - max(before, value)
                 fell = min(before, value) - max(between)
                 if max(rose, fell) >= threshold:
+                    if self.is_bounce(when, [value, *between]):
+                        break
                     size = max(abs(v - (before + value) / 2) for v in between)
                     break
             if abs(before - value) < threshold:
@@ -152,6 +189,63 @@ class JumpDetector:
             self.history.clear()  # count each jump once
         self.history.append((when, value))
         return size
+
+
+# ------------------------------------------------------ the radio, on USB
+
+class Radio(threading.Thread):
+    """Finds an EdgeTX or OpenTX radio plugged in as a USB joystick."""
+
+    VID, PID = 0x1209, 0x4F54  # shared by every EdgeTX radio; the name tells them apart
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.name, self.channels = "", None
+
+    def run(self):
+        while hid:
+            device = None
+            try:
+                for found in hid.enumerate(self.VID, self.PID):
+                    device = hid.device()
+                    device.open_path(found["path"])
+                    name = (found["product_string"] or "EdgeTX radio").strip()
+                    self.name = name.removesuffix(" Joystick")
+                    while True:
+                        report = device.read(64, 1000)
+                        if report:
+                            self.channels = self.decode(bytes(report))
+            except (OSError, ValueError):
+                pass  # unplugged, or not ready yet
+            finally:
+                if device:
+                    device.close()
+            self.name, self.channels = "", None
+            time.sleep(1)
+
+    @staticmethod
+    def decode(report):
+        """Three bytes of buttons, then eight channels from 0 to 2048."""
+        if len(report) < 19:
+            return None
+        return tuple(LOW + raw / 2 for raw in struct.unpack_from("<8H", report, 3))
+
+
+def same_radio(history):
+    """Is the radio on USB the one the quad hears?
+
+    history holds (radio channels, quad sticks) pairs taken at the same moments.
+    True or False once a stick has moved enough to tell, otherwise None.
+    """
+    answers = []
+    for i in range(len(STICKS)):
+        stick = [quad[i] for _, quad in history]
+        if len(stick) < 20 or max(stick) - min(stick) < TRAVEL * 0.3:
+            continue
+        error = min(sum(abs(radio[c] - quad[i]) for radio, quad in history) / len(stick)
+                    for c in range(8))
+        answers.append(error < TRAVEL * 0.05)
+    return any(answers) if answers else None
 
 
 # ------------------------------------------------------ joystick for sims
@@ -368,6 +462,11 @@ class App:
         self.link = ttk.Label(top, foreground=DIM)
         self.link.pack(side="right")
 
+        self.radio_line = tk.Label(root, bg=BG, fg=DIM, anchor="w", font=(FONT, 10), padx=14)
+        self.radio_line.pack(fill="x")
+        self.radio, self.pairs, self.linked = Radio(), deque(maxlen=60), None
+        self.radio.start()
+
         self.verdict = tk.Label(root, bg=BG, fg=TEXT, anchor="w", font=(FONT, 15, "bold"), padx=14)
         self.verdict.pack(fill="x", pady=(6, 0))
         self.hint = tk.Label(root, bg=BG, fg=DIM, anchor="w", font=(FONT, 10), padx=14)
@@ -449,6 +548,25 @@ class App:
     def say(self, text):
         self.note, self.note_until = text, time.monotonic() + 8
 
+    def describe_radio(self):
+        name, channels, monitor = self.radio.name, self.radio.channels, self.monitor
+        if not name:
+            self.pairs.clear()
+            self.linked = None
+            return "Radio: plug it into USB as a joystick too, and its name appears here"
+        if channels and self.running() and monitor.channels and not monitor.lost:
+            self.pairs.append((channels, monitor.channels[:4]))
+            answer = same_radio(self.pairs)
+            self.linked = self.linked if answer is None else answer
+        else:
+            self.pairs.clear()
+            self.linked = None
+        if self.linked is None:
+            return f"Radio on USB: {name}" + (" · move a stick to check it is the one your quad hears"
+                                              if self.pairs else "")
+        return f"Radio on USB: {name} · " + ("this is the radio your quad hears" if self.linked else
+                                             "your quad is hearing a DIFFERENT radio")
+
     def refresh(self):
         monitor = self.monitor
         self.connect["text"] = "Disconnect" if self.running() else "Connect"
@@ -470,6 +588,7 @@ class App:
             self.draw(monitor)
         if time.monotonic() < self.note_until:
             hint = self.note
+        self.radio_line.config(text=self.describe_radio())
         self.verdict.config(text=verdict, fg=colour)
         self.hint.config(text=hint)
         self.link.config(text=link, foreground=link_colour)
