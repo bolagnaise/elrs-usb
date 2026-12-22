@@ -85,7 +85,11 @@ set usb_hid_cdc = ON
 save
 ```
 
-Then unplug the drone, plug it in again and choose it in the simulator. ELRS USB doesn't need to be open. It updates about 100 times a second, which is slower than ELRS USB, and Betaflight ignores stick commands in this mode while the flight battery is unplugged. Each stick has only 255 steps, and it stops while the drone is armed. If the CLI says the setting is unknown, your firmware doesn't include it.
+Then unplug the drone, plug it in again and choose it in the simulator. ELRS USB and vJoy aren't needed. Betaflight ignores stick commands in this mode while the flight battery is unplugged, and the joystick stops while the drone is armed. If the CLI says the setting is unknown, your firmware doesn't include it.
+
+In current Betaflight releases, each stick has only 255 steps and updates about 60 to 125 times a second, depending on the flight controller. ELRS USB passes on every step and keeps up with a 500 Hz link.
+
+**This is about to get much better.** A proposed Betaflight change, [#16228](https://github.com/betaflight/betaflight/pull/16228), gives each stick its full 1000 steps and lets the computer read it 1000 times a second. Once your drone runs a version that includes it, this will be the simplest way to fly a sim on any system. Calibrate the joystick again after updating.
 
 ## Stick commands
 
