@@ -20,13 +20,13 @@ You need a quad running Betaflight, with an ExpressLRS receiver bound to your ra
 
 The line at the top sums up the result. **Save log…** writes every reading to a CSV file. No quad to hand? Choose **Demo** in the list to see what jitter looks like.
 
-A false jump is a reading that leaps away and comes back within 35 ms, which is faster than a hand can move. The swinging you get when a stick springs back to centre is left out. If you see jumps here, try the radio alone as a USB joystick too. Jumps in both places point to the radio's gimbal or wiring; jumps only here point to the radio link or receiver.
+A false jump is a reading that leaps away and comes back within 35 ms, which is faster than a hand can move. The swinging you get when a stick springs back to centre is left out, so for up to 0.8 seconds after you let go, small jumps near centre aren't counted. Slow, steady movement gives the best test. If you see jumps here, try the radio alone as a USB joystick too. Jumps in both places point to the radio's gimbal or wiring; jumps only here point to the radio link or receiver.
 
 ### Which radio is it?
 
 Plug an EdgeTX or OpenTX radio into USB as well, choose **USB Joystick** on it, and ELRS USB shows its name. Move a stick and it also tells you whether that is the radio your quad is hearing. ExpressLRS doesn't send the radio's model over the air, so it can't be named from the quad alone.
 
-ELRS USB doesn't change any settings. While connected, it asks the quad to refuse to arm, and it lifts that when you disconnect.
+ELRS USB doesn't change any settings. While connected, it asks the quad to refuse to arm, and it lifts that when you disconnect. If the program is closed by force, unplug the quad to clear it.
 
 ## Catch more jumps
 

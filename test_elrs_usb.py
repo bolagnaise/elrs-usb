@@ -42,10 +42,10 @@ class Jumps(unittest.TestCase):
         self.assertEqual(count([1000] * 50 + [2000] * 50, 100), 0)
 
     def test_spring_bounce_after_letting_go_is_not_a_jump(self):
-        # A real gimbal swings at about 25 Hz and settles within about 0.33 s.
+        # Real gimbals swing at 20 to 40 Hz and take up to about half a second to settle.
         for rate in (100, 250, 500, 1000):
             for held in (-500, -250, 120, 250, 500):
-                for decay in (12, 30, 80):
+                for decay in (8, 12, 30, 80):
                     for phase in range(5):
                         samples = [1500 + held] * rate
                         for n in range(rate):

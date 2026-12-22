@@ -24,7 +24,7 @@ try:
 except ImportError:
     hid = None  # everything works without it except naming the radio
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
 TRAVEL = HIGH - LOW
@@ -130,41 +130,51 @@ class JumpDetector:
     real movement, however fast, carries on past the readings on either side.
 
     A stick's spring can, though: let go of it and it swings around the centre
-    at about 25 Hz for a third of a second. Those swings are not counted.
+    at 20 to 40 Hz, fading over about half a second. Those swings are not counted.
     """
 
     WINDOW = 0.035
-    BOUNCE = 0.45  # how long to allow for the swinging after a release
+    BOUNCE = 0.8  # how long to allow for the swinging after a release
+    FADE = 3  # the swinging allowed for shrinks by exp(-FADE * seconds)
 
     def __init__(self):
         self.reset()
 
     def reset(self):
         self.history = deque(maxlen=200)
-        self.held = None  # [side, since, furthest, last time near the furthest]
-        self.bounce_until, self.bounce_size = 0, 0
+        self.held = None  # [side, arrived there, how far out, last seen there]
+        self.released, self.bounce_size, self.released_side = -math.inf, 0, 0
 
     def watch_for_release(self, when, value, threshold):
         """Notice a stick that was held to one side snapping back to centre."""
         offset = value - CENTRE
+        if when - self.released < self.WINDOW and offset * self.released_side > self.bounce_size * 0.85:
+            self.released = -math.inf  # straight back where it was held: that was a jump
         if self.held:
-            side, since, furthest, near = self.held
+            side, arrived, furthest, near = self.held
             distance = offset * side
             if distance < furthest * 0.4:
-                if near - since >= 0.02 and when - near <= 0.06:
-                    self.bounce_size = max(furthest * 0.8,
-                                           self.bounce_size if when < self.bounce_until else 0)
-                    self.bounce_until = when + self.BOUNCE
+                if near - arrived >= 0.015 and when - near <= 0.03:
+                    if furthest > self.bounce_limit(when):
+                        self.released, self.bounce_size, self.released_side = when, furthest, side
                 self.held = None
-            else:
-                self.held[2] = max(furthest, distance)
-                if distance >= self.held[2] * 0.9:
-                    self.held[3] = when
+            elif distance * 0.9 > furthest:
+                self.held = [side, when, distance, when]
+            elif distance >= furthest * 0.9:
+                self.held = [side, arrived, max(furthest, distance), when]
+            elif when - near > 0.03:
+                self.held = [side, near, distance, when]
         if not self.held and abs(offset) >= threshold * 2:
             self.held = [1 if offset > 0 else -1, when, abs(offset), when]
 
+    def bounce_limit(self, when):
+        """How far from centre the spring could still be swinging the stick."""
+        since = when - self.released
+        return self.bounce_size * math.exp(-self.FADE * since) if since < self.BOUNCE else 0
+
     def is_bounce(self, when, values):
-        return when < self.bounce_until and all(abs(v - CENTRE) <= self.bounce_size for v in values)
+        limit = self.bounce_limit(when - self.WINDOW)
+        return all(abs(v - CENTRE) <= limit for v in values)
 
     def add(self, when, value, threshold):
         """Return the size of a jump that has just ended, or 0."""
