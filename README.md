@@ -48,14 +48,16 @@ A false jump is a reading that leaps away and comes back within 35 ms, which is 
 
 ### Catch more jumps
 
-Betaflight answers about 100 times a second by default. A 500 Hz ExpressLRS link sends five packets in that time, so a jump lasting one packet can be missed. To read faster, enter this in the Betaflight CLI:
+Betaflight answers about 100 times a second by default. A 500 Hz ExpressLRS link sends five packets in that time, so a jump lasting one packet can be missed, and a sim feels less smooth.
+
+When ELRS USB sees that slow default, it offers to speed the drone up. If you say yes, it sets `serial_update_rate_hz = 1000`, saves and restarts the drone. You only do this once per drone. The top right corner shows how many readings a second you get.
+
+To go back, enter this in the Betaflight CLI:
 
 ```
-set serial_update_rate_hz = 1000
+set serial_update_rate_hz = 100
 save
 ```
-
-The top right corner shows how many readings a second you get. Set it back to `100` when you have finished testing.
 
 ### Which radio is it?
 
@@ -72,7 +74,7 @@ There are two ways. **Read [Stick commands](#stick-commands) first**, because fl
 3. Open ELRS USB and connect to the drone. The bottom of the window says when games can see it.
 4. In the simulator, choose **vJoy Device** and calibrate it.
 
-Leave ELRS USB open while you fly. For smoother control, [raise the reading rate](#catch-more-jumps) too.
+Leave ELRS USB open while you fly. For smoother control, say yes when it [offers to speed the drone up](#catch-more-jumps).
 
 ### Windows, Mac or Linux, with Betaflight alone
 
@@ -129,7 +131,7 @@ Then plug the radio in again. Without this you still see the radio's name.
 
 ## What it does to your drone
 
-ELRS USB reads the sticks, link status and signal strength. It doesn't change any settings itself, but your sticks can: see [Stick commands](#stick-commands). While connected, it asks the drone to refuse to arm, and it lifts that when you disconnect. If the program is closed by force, unplug the drone to clear it.
+ELRS USB reads the sticks, link status and signal strength. The only setting it can change is the [USB reading rate](#catch-more-jumps), and it always asks first. Your sticks can change others: see [Stick commands](#stick-commands). While connected, it asks the drone to refuse to arm, and it lifts that when you disconnect. If the program is closed by force, unplug the drone to clear it.
 
 ## Run from source
 

@@ -16,7 +16,7 @@ import time
 import tkinter as tk
 import webbrowser
 from collections import deque
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import serial
 from serial.tools import list_ports
@@ -29,12 +29,13 @@ try:
 except ImportError:
     hid = None  # everything works without it except naming the radio
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
 TRAVEL = HIGH - LOW
 CENTRE = 1500
+FASTER = 1000  # how often to have Betaflight look at USB; it starts out at 100
 
 MSP_FC_VARIANT, MSP_SET_ARMING_DISABLED = 2, 99
 MSP_RC, MSP_ANALOG, MSP_STATUS_EX = 105, 110, 150
@@ -86,6 +87,31 @@ class Quad:
                 continue
             return rest[:-1] if head[1:2] == b">" else None
         return None
+
+    def command_line(self, text, until):
+        """Type into Betaflight's command line and return its answer up to one of the endings."""
+        self.serial.write(text)
+        answer, deadline = b"", time.perf_counter() + 3
+        while time.perf_counter() < deadline and not any(end in answer for end in until):
+            answer += self.serial.read(max(1, self.serial.in_waiting))
+        return answer
+
+    def read_faster(self):
+        """Save a faster USB rate and restart the quad. Returns whether it was saved, or
+        None if the command line didn't open, in which case nothing has happened."""
+        prompt = b"\n# "
+        self.serial.reset_input_buffer()
+        if prompt not in self.command_line(b"#", [prompt]):  # it stays shut on an armed quad
+            return None
+        name = b"serial_update_rate_hz"
+        answer = self.command_line(b"set %s = %d\r" % (name, FASTER), [prompt])
+        accepted = b"%s set to %d" % (name, FASTER) in answer
+        try:
+            # Leaving without saving also restarts the quad.
+            self.command_line(b"save\r" if accepted else b"exit\r", [b"Rebooting"])
+        except (serial.SerialException, OSError):
+            pass  # it restarted before we had read everything
+        return accepted
 
     def close(self):
         self.serial.close()
@@ -337,6 +363,10 @@ class UsbLost(Exception):
     """The quad was connected, then went away."""
 
 
+class Restarting(Exception):
+    """We have just told the quad to restart."""
+
+
 class Monitor(threading.Thread):
     """Polls the quad as fast as it answers and keeps the results."""
 
@@ -350,6 +380,9 @@ class Monitor(threading.Thread):
         self.start_time = 0.0
         self.lock = threading.Lock()
         self.stopping = threading.Event()
+        self.go_faster = threading.Event()
+        self.faster_failed = False
+        self.betaflight, self.running_since = False, math.inf
         self.threshold = TRAVEL * 0.02
         self.joystick = None
         self.state, self.message = "connecting", "Connecting…"
@@ -376,12 +409,18 @@ class Monitor(threading.Thread):
         quad = None
         try:
             quad = self.open(self.port)
+            self.betaflight = quad.ask(MSP_FC_VARIANT) == b"BTFL"
             self.block_arming(quad)
             while True:
                 self.state = "running"
+                self.running_since = time.perf_counter()
                 try:
                     self.poll(quad)
                     break
+                except Restarting:
+                    quad = self.reconnect(quad, planned=True)
+                    if not quad:
+                        break
                 except (serial.SerialException, OSError, UsbLost):
                     quad = self.reconnect(quad)
                     if not quad:
@@ -436,15 +475,29 @@ class Monitor(threading.Thread):
         """Stop the arm switch from arming the quad while it is on the desk."""
         self.arming_blocked = quad.ask(MSP_SET_ARMING_DISABLED, b"\x01\x00") is not None
 
-    def reconnect(self, quad):
+    def could_be_faster(self):
+        """Is the quad answering at Betaflight's slow default, and is it safe to change that?"""
+        return (self.betaflight and self.port != DEMO and self.state == "running"
+                and time.perf_counter() - self.running_since > 2 and 0 < self.rate < 150
+                and not self.menus)  # saving would also save anything the sticks changed in the menu
+
+    def speed_up(self, quad):
+        saved = quad.read_faster()
+        self.faster_failed = not saved
+        if saved is not None:
+            raise Restarting
+
+    def reconnect(self, quad, planned=False):
         """Wait for the quad to come back on USB. Returns None if told to stop."""
         lost_at = time.perf_counter()
-        self.state, self.rate, self.menu = "usb_lost", 0, False
-        self.usb_drops += 1
+        self.state, self.rate, self.menu = "restarting" if planned else "usb_lost", 0, False
+        self.usb_drops += not planned
         with self.lock:
             if self.joystick:
                 self.joystick.send((CENTRE, CENTRE, CENTRE, LOW))  # don't leave a sim turning
         self.close_quietly(quad)
+        if planned:
+            self.stopping.wait(1)  # don't catch it just before it goes
         while not self.stopping.wait(0.25):
             ports = [self.port] + [p.device for p in list_ports.comports()  # it may be renumbered
                                    if self.identity and p.device != self.port
@@ -462,8 +515,8 @@ class Monitor(threading.Thread):
                         self.close_quietly(quad)
                     continue
                 self.port = port
-                self.restarts += restarted
-                self.menu_restarts += restarted and lost_at - self.menu_seen < 5
+                self.restarts += restarted and not planned
+                self.menu_restarts += restarted and not planned and lost_at - self.menu_seen < 5
                 with self.lock:
                     self.mark_usb_gap(lost_at, restarted)
                 return quad
@@ -487,6 +540,9 @@ class Monitor(threading.Thread):
         start, previous = self.start_time, time.perf_counter()
         next_status, recent, misses = 0.0, deque(), 0
         while not self.stopping.is_set():
+            if self.go_faster.is_set():
+                self.go_faster.clear()
+                self.speed_up(quad)
             if not misses and time.perf_counter() >= next_status:
                 next_status = time.perf_counter() + 0.2
                 flags = arming_flags(quad.ask(MSP_STATUS_EX)) or 0
@@ -637,7 +693,7 @@ class App:
                                      command=lambda: webbrowser.open(DOWNLOADS))
         if WINDOWS:
             self.games.pack(side="left", padx=(24, 8))
-        self.next_try = 0.0
+        self.next_try, self.offered = 0.0, False
         self.save = ttk.Button(bottom, text="Save log…", command=self.save_log)
         self.save.pack(side="right")
         self.reset = ttk.Button(bottom, text="Reset counts", command=self.clear)
@@ -676,7 +732,7 @@ class App:
             self.monitor.stopping.set()
             return
         self.find_ports()
-        self.next_try = 0.0
+        self.next_try, self.offered = 0.0, False
         self.monitor = Monitor(self.ports[self.port.get()])
         self.monitor.start()
 
@@ -696,6 +752,26 @@ class App:
                 self.show_games("Games can't see this yet", WARN, need_driver=True)
             except (RuntimeError, OSError) as error:
                 self.show_games(f"Games can't see this: {error}", WARN)
+
+    def offer_speed(self):
+        """Ask before changing a setting on someone's quad."""
+        monitor = self.monitor
+        if monitor.faster_failed:
+            monitor.faster_failed = False
+            self.say("The quad didn't accept the faster rate, so its settings were left alone.")
+        if self.offered or not monitor.could_be_faster():
+            return
+        self.offered = True
+        if messagebox.askyesno(
+                "Make it faster?",
+                f"Your quad sends {monitor.rate} stick readings a second, which is Betaflight's default. "
+                "ELRS USB can speed that up, for smoother control in games and a better jitter test.\n\n"
+                f"This changes one setting on the quad (serial_update_rate_hz = {FASTER}), saves it and "
+                "restarts the quad. You only need to do it once.\n\nSpeed it up now?"):
+            if self.monitor is monitor and monitor.could_be_faster():
+                monitor.go_faster.set()
+            else:
+                self.say("The quad was disconnected or its menu was opened, so nothing was changed.")
 
     def show_games(self, text, colour=DIM, need_driver=False):
         self.games.config(text=text, foreground=colour)
@@ -763,6 +839,8 @@ class App:
                 verdict, colour = "USB dropped out. Waiting for the quad to come back…", WARN
                 hint = "This is the USB connection, not the radio link. " + self.usb_summary(monitor)
                 link, link_colour = "NO USB", WARN
+            elif monitor.state == "restarting":
+                verdict, hint = "Speeding up the quad. It's restarting…", "This takes a few seconds."
             elif monitor.state != "stopped":
                 verdict = monitor.message
                 colour = BAD if monitor.state == "error" else TEXT
@@ -774,6 +852,8 @@ class App:
         self.hint.config(text=hint)
         self.link.config(text=link, foreground=link_colour)
         self.root.after(50, self.refresh)
+        if monitor:
+            self.offer_speed()
 
     @staticmethod
     def usb_summary(monitor):

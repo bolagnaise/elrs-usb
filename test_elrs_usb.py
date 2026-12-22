@@ -120,11 +120,17 @@ class FakeQuad(threading.Thread):
         self.port = os.ttyname(slave)
         self.arming, self.reads, self.lost = [], 0, False
         self.blocked, self.silent, self.menu = False, False, False
+        self.typed, self.saved, self.accepts = [], False, True
 
     def run(self):
         while True:
             try:
-                head = os.read(self.master, 5)
+                head = os.read(self.master, 1)
+                if head == b"#":
+                    self.command_line()
+                    continue
+                while len(head) < 5:
+                    head += os.read(self.master, 5 - len(head))
                 size, command = head[3], head[4]
                 rest = b""
                 while len(rest) < size + 1:
@@ -139,6 +145,25 @@ class FakeQuad(threading.Thread):
             for byte in frame:
                 checksum ^= byte
             os.write(self.master, b"boot noise$M>" + frame + bytes([checksum]))
+
+    def command_line(self):
+        """Echoes and answers as Betaflight's command line does, then restarts."""
+        os.write(self.master, b"\r\nEntering CLI Mode, type 'exit' to return, or 'help'\r\n\r\n# ")
+        while True:
+            line = b""
+            while not line.endswith(b"\r"):
+                typed = os.read(self.master, 1)
+                os.write(self.master, b"\r\n" if typed == b"\r" else typed)
+                line += typed
+            self.typed.append(line[:-1].decode())
+            if line in (b"save\r", b"exit\r"):
+                self.saved = line == b"save\r"
+                os.write(self.master, b"\r\nRebooting")
+                time.sleep(0.5)
+                self.blocked = False
+                return
+            os.write(self.master, (b"serial_update_rate_hz set to 1000" if self.accepts else
+                                   b"###ERROR IN set: INVALID NAME: serial_update_rate_hz###") + b"\r\n\r\n# ")
 
     def answer(self, command, payload):
         if command == elrs_usb.MSP_FC_VARIANT:
@@ -228,6 +253,51 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((monitor.restarts, monitor.menu_restarts, monitor.menus), (1, 1, 1))
         self.assertEqual([row[1] for row in monitor.log if row[1]],
                          ["menu_opened", "usb_back_quad_restarted"])
+
+    def speed_up(self, accepts):
+        quad = FakeQuad()
+        quad.accepts = accepts
+        quad.start()
+        monitor = Monitor(quad.port)
+        monitor.start()
+        time.sleep(0.5)
+        self.assertEqual(monitor.state, "running")
+        monitor.go_faster.set()
+        time.sleep(0.3)
+        self.assertEqual(monitor.state, "restarting")
+        deadline = time.monotonic() + 10
+        while monitor.state != "running" and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(monitor.state, "running")
+        self.assertTrue(quad.blocked)  # arming is blocked again after the restart
+        self.assertEqual((monitor.usb_drops, monitor.restarts), (0, 0))
+        monitor.stopping.set()
+        monitor.join(2)
+        return quad, monitor
+
+    def test_speeding_up_saves_one_setting(self):
+        quad, monitor = self.speed_up(accepts=True)
+        self.assertEqual(quad.typed, ["set serial_update_rate_hz = 1000", "save"])
+        self.assertTrue(quad.saved)
+        self.assertFalse(monitor.faster_failed)
+
+    def test_nothing_is_saved_if_the_setting_is_refused(self):
+        quad, monitor = self.speed_up(accepts=False)
+        self.assertEqual(quad.typed, ["set serial_update_rate_hz = 1000", "exit"])
+        self.assertFalse(quad.saved)
+        self.assertTrue(monitor.faster_failed)
+
+    def test_speed_is_only_offered_when_slow_and_safe(self):
+        monitor = Monitor("none")
+        monitor.betaflight, monitor.state, monitor.rate = True, "running", 97
+        monitor.running_since = time.perf_counter() - 3
+        self.assertTrue(monitor.could_be_faster())
+        for name, value in (("rate", 400), ("menus", 1), ("betaflight", False), ("state", "usb_lost")):
+            before = getattr(monitor, name)
+            setattr(monitor, name, value)
+            with self.subTest(name):
+                self.assertFalse(monitor.could_be_faster())
+            setattr(monitor, name, before)
 
     def test_short_status_reply_has_no_flags(self):
         self.assertIsNone(arming_flags(b""))
