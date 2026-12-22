@@ -115,16 +115,17 @@ jobs:
             ${{ matrix.file }}
             ELRS-USB-Windows-Setup.exe
 
-  release:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.version.outputs.new == 'true'
-    needs: [version, build]
-    runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ needs.version.outputs.tag }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          merge-multiple: true
-          path: files
-      - run: gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "ELRS USB $TAG" --generate-notes
+      # Each system publishes as soon as it passes, so a long queue for one doesn't hold up the rest.
+      - name: Publish
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.version.outputs.new == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "ELRS USB $TAG" --generate-notes ||
+            gh release view "$TAG" >/dev/null  # another system may have just created it
+          files=("${{ matrix.file }}")
+          if [ "$RUNNER_OS" = Windows ]; then files+=(ELRS-USB-Windows-Setup.exe); fi
+          gh release upload "$TAG" "${files[@]}" --clobber
