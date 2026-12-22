@@ -6,9 +6,31 @@ See the stick positions your quad **really receives** over ExpressLRS. Plug the 
 
 ## Download
 
-Get `ELRS-USB.exe` from the [latest release](https://github.com/bolagnaise/elrs-usb/releases/latest). There is nothing to install. The program isn't code-signed, so Windows may warn you the first time: choose **More info**, then **Run anyway**.
+Get the file for your computer from the [latest release](https://github.com/bolagnaise/elrs-usb/releases/latest). There is nothing to install.
+
+| Computer | File | First time you open it |
+| --- | --- | --- |
+| Windows | `ELRS-USB-Windows.exe` | If Windows warns you, choose **More info**, then **Run anyway**. |
+| Mac with Apple silicon | `ELRS-USB-Mac-AppleSilicon.zip` | Unzip and open it. When macOS blocks it, go to **System Settings > Privacy & Security** and choose **Open Anyway**. |
+| Mac with Intel | `ELRS-USB-Mac-Intel.zip` | Same as above. |
+| Linux (x86-64) | `ELRS-USB-Linux.tar.gz` | Unpack it and run `./ELRS-USB`. See [Linux](#linux). |
+
+The warnings appear because the program isn't code-signed.
 
 You need a quad running Betaflight, with an ExpressLRS receiver bound to your radio.
+
+### Linux
+
+Linux may not let you use the quad's port at first. On Debian and Ubuntu, run `sudo usermod -aG dialout $USER`, then log out and back in. On Arch the group is `uucp`.
+
+To let ELRS USB check that the radio on USB is the one your quad hears, it also needs to read the radio:
+
+```
+echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="4f54", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-edgetx.rules
+sudo udevadm control --reload
+```
+
+Then plug the radio in again. Without this you still see the radio's name.
 
 ## Test your sticks
 
@@ -58,7 +80,7 @@ The top right corner shows how many readings a second you get. Set it back to `1
 
 ## Fly a simulator with your quad
 
-**With Betaflight alone (try this first).** Many flight controllers can act as a USB joystick themselves, with no extra program and updating with every radio packet. In the CLI, enter:
+**With Betaflight alone (try this first).** This works on Windows, Mac and Linux. Many flight controllers can act as a USB joystick themselves, with no extra program and updating with every radio packet. In the CLI, enter:
 
 ```
 set usb_hid_cdc = ON
@@ -67,7 +89,7 @@ save
 
 Then unplug the quad and plug it in again. In this mode Betaflight also ignores [stick commands](#stick-commands), as long as the flight battery is unplugged. Each stick has only 255 steps, and it stops while the quad is armed. If the CLI says the setting is unknown, your firmware doesn't include it.
 
-**With ELRS USB.** Turn off [stick commands](#stick-commands) first. Install [vJoy](https://github.com/BrunnerInnovation/vJoy/releases), connect to the quad, tick **Use as joystick for sims** and choose *vJoy Device* in the simulator. Sticks keep their full resolution, but arrive at the reading rate above, so do the CLI step there first.
+**With ELRS USB (Windows only).** Turn off [stick commands](#stick-commands) first. Install [vJoy](https://github.com/BrunnerInnovation/vJoy/releases), connect to the quad, tick **Use as joystick for sims** and choose *vJoy Device* in the simulator. Sticks keep their full resolution, but arrive at the reading rate above, so do the CLI step there first.
 
 ## Run from source
 

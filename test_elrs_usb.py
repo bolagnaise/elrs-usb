@@ -84,6 +84,11 @@ class RadioOnUsb(unittest.TestCase):
         self.assertEqual(Radio.decode(report)[:4], (988, 1500, 2012, 1500))
         self.assertIsNone(Radio.decode(b"short"))
 
+    @unittest.skipUnless(elrs_usb.MAC and elrs_usb.hid, "only matters on a Mac")
+    def test_mac_shares_the_radio_with_games(self):
+        elrs_usb.hid.enumerate()
+        self.assertTrue(Radio.can_share())
+
     def test_same_radio(self):
         def wave(n, shift):
             return 1500 + 400 * math.sin(n / 10 + shift)

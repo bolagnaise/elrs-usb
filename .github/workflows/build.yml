@@ -3,28 +3,52 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  test:
+  # Raising VERSION in elrs_usb.py publishes a new release.
+  version:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      new: ${{ steps.version.outputs.new }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y python3-tk python3-serial
-      - run: /usr/bin/python3 -m unittest -v
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' elrs_usb.py)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then echo "new=false"; else echo "new=true"; fi >> "$GITHUB_OUTPUT"
 
-  windows:
-    runs-on: windows-latest
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, file: ELRS-USB-Windows.exe}
+          - {os: macos-14, file: ELRS-USB-Mac-AppleSilicon.zip}
+          - {os: macos-15-intel, file: ELRS-USB-Mac-Intel.zip}
+          - {os: ubuntu-22.04, file: ELRS-USB-Linux.tar.gz}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt pyinstaller==6.*
-      - run: pyinstaller --onefile --windowed --name ELRS-USB elrs_usb.py
-      - name: Check that the program starts and stays open
+      - name: Test against a simulated quad
+        if: runner.os != 'Windows'
+        run: python -m unittest -v
+      - run: pyinstaller --windowed --name ELRS-USB ${{ runner.os == 'macOS' && '--onedir --osx-bundle-identifier io.github.bolagnaise.elrs-usb' || '--onefile' }} elrs_usb.py
+
+      - name: Start it (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $app = Start-Process dist/ELRS-USB.exe -PassThru
@@ -34,27 +58,43 @@ jobs:
           "Window: $title"
           if ($title -notlike "ELRS USB*") { throw "The main window did not open" }
           Get-Process ELRS-USB | Stop-Process
+          Move-Item dist/ELRS-USB.exe ${{ matrix.file }}
+      - name: Start it (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          dist/ELRS-USB.app/Contents/MacOS/ELRS-USB & app=$!
+          sleep 15
+          kill -0 $app && kill $app
+          codesign --verify --deep dist/ELRS-USB.app
+          ditto -c -k --keepParent dist/ELRS-USB.app ${{ matrix.file }}
+      - name: Start it (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb xdotool
+          export DISPLAY=:99
+          Xvfb :99 & sleep 2
+          dist/ELRS-USB & app=$!
+          sleep 10
+          kill -0 $app
+          xdotool search --name "ELRS USB"
+          kill $app
+          tar -czf ${{ matrix.file }} -C dist ELRS-USB
+
       - uses: actions/upload-artifact@v4
         with:
-          name: ELRS-USB
-          path: dist/ELRS-USB.exe
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}
 
-  # Raising VERSION in elrs_usb.py publishes a new release.
   release:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [test, windows]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.version.outputs.new == 'true'
+    needs: [version, build]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: ELRS-USB
-      - run: |
-          tag="v$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' elrs_usb.py)"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "$tag is already released"
-          else
-            gh release create "$tag" ELRS-USB.exe --target "$GITHUB_SHA" --title "ELRS USB $tag" --generate-notes
-          fi
+          merge-multiple: true
+          path: files
+      - run: gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "ELRS USB $TAG" --generate-notes

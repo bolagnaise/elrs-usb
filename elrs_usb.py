@@ -5,6 +5,7 @@ live, counts false jumps, and can pass the sticks to a simulator through vJoy.
 """
 import csv
 import ctypes
+import errno
 import math
 import os
 import random
@@ -20,11 +21,15 @@ import serial
 from serial.tools import list_ports
 
 try:
-    import hid
+    if sys.platform.startswith("linux"):
+        import hidraw as hid  # the plain "hid" backend would take the radio away from games
+    else:
+        import hid
 except ImportError:
     hid = None  # everything works without it except naming the radio
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
+WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
 TRAVEL = HIGH - LOW
@@ -54,7 +59,8 @@ class Quad:
     """A flight controller on USB, spoken to with MSP v1."""
 
     def __init__(self, port):
-        self.serial = serial.Serial(port, 115200, timeout=0.3, write_timeout=1)
+        self.serial = serial.Serial(port, 115200, timeout=0.3, write_timeout=1,
+                                    exclusive=None if WINDOWS else True)
 
     def ask(self, command, payload=b""):
         """Return the reply's payload, or None if there was no valid reply."""
@@ -229,22 +235,34 @@ class Radio(threading.Thread):
         while hid:
             device = None
             try:
-                for found in hid.enumerate(self.VID, self.PID):
+                found = next(iter(hid.enumerate(self.VID, self.PID)), None)
+                self.name = found and (found["product_string"] or "EdgeTX radio").strip().removesuffix(" Joystick")
+                if found and self.can_share():
                     device = hid.device()
                     device.open_path(found["path"])
-                    name = (found["product_string"] or "EdgeTX radio").strip()
-                    self.name = name.removesuffix(" Joystick")
                     while True:
                         report = device.read(64, 1000)
                         if report:
                             self.channels = self.decode(bytes(report))
             except (OSError, ValueError):
-                pass  # unplugged, or not ready yet
+                pass  # unplugged, not ready yet, or we may only see its name
             finally:
                 if device:
                     device.close()
-            self.name, self.channels = "", None
+            self.channels = None
             time.sleep(1)
+
+    @staticmethod
+    def can_share():
+        """On a Mac, make sure that reading the radio doesn't take it away from a simulator."""
+        if not MAC:
+            return True
+        try:
+            library = ctypes.CDLL(hid.__file__)
+            library.hid_darwin_set_open_exclusive(0)
+            return library.hid_darwin_get_open_exclusive() == 0
+        except (OSError, AttributeError):
+            return False
 
     @staticmethod
     def decode(report):
@@ -361,10 +379,7 @@ class Monitor(threading.Thread):
                         break
             self.state, self.message = "stopped", "Disconnected"
         except (serial.SerialException, OSError) as error:
-            busy = "PermissionError" in str(error) or "Access is denied" in str(error)
-            self.state = "error"
-            self.message = ("Another program is using this port. Close Betaflight Configurator."
-                            if busy else "The USB port couldn't be opened.")
+            self.state, self.message = "error", self.explain(error)
         except RuntimeError as error:
             self.state, self.message = "error", str(error)
         finally:
@@ -376,6 +391,16 @@ class Monitor(threading.Thread):
                     pass
                 self.close_quietly(quad)
             self.set_joystick(None)
+
+    @staticmethod
+    def explain(error):
+        text = str(error)
+        if error.errno == errno.EACCES and not WINDOWS:
+            return "Linux won't let you use this port yet. See \"Linux\" in the README."
+        if (error.errno in (errno.EBUSY, errno.EACCES) or "exclusively lock" in text
+                or "PermissionError" in text or "Access is denied" in text):
+            return "Another program is using this port. Close Betaflight Configurator."
+        return "The USB port couldn't be opened."
 
     @staticmethod
     def open(port):
@@ -546,7 +571,7 @@ class Monitor(threading.Thread):
 BG, PANEL, GRID = "#11151c", "#1a202a", "#2b3442"
 TEXT, DIM = "#e8edf4", "#93a0b3"
 LINE, BAD, GOOD, WARN = "#4cc2ff", "#ff5c5c", "#4ddb8b", "#ffb84d"
-FONT = "Segoe UI" if sys.platform == "win32" else "Helvetica"
+FONT = "Segoe UI" if WINDOWS else "Helvetica"
 
 
 class App:
@@ -601,7 +626,8 @@ class App:
         self.joystick_on = tk.BooleanVar()
         self.joystick = ttk.Checkbutton(bottom, text="Use as joystick for sims (vJoy)",
                                         variable=self.joystick_on, command=self.toggle_joystick)
-        self.joystick.pack(side="left", padx=24)
+        if WINDOWS:  # vJoy only exists there; the README has a way that works everywhere
+            self.joystick.pack(side="left", padx=24)
         self.save = ttk.Button(bottom, text="Save log…", command=self.save_log)
         self.save.pack(side="right")
         self.reset = ttk.Button(bottom, text="Reset counts", command=self.clear)
@@ -817,7 +843,7 @@ class App:
 
 
 def main():
-    if sys.platform == "win32":
+    if WINDOWS:
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except (AttributeError, OSError):
