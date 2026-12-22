@@ -120,6 +120,7 @@ class FakeQuad(threading.Thread):
         self.port = os.ttyname(slave)
         self.arming, self.reads, self.lost = [], 0, False
         self.blocked, self.silent, self.menu = False, False, False
+        self.ignored = None
         self.typed, self.saved, self.accepts = [], False, True
 
     def run(self):
@@ -137,7 +138,7 @@ class FakeQuad(threading.Thread):
                     rest += os.read(self.master, size + 1 - len(rest))
             except (OSError, IndexError):
                 return
-            if self.silent:
+            if self.silent or command == self.ignored:
                 continue
             reply = self.answer(command, rest[:-1])
             frame = bytes([len(reply), command]) + reply
@@ -298,6 +299,21 @@ class EndToEnd(unittest.TestCase):
             with self.subTest(name):
                 self.assertFalse(monitor.could_be_faster())
             setattr(monitor, name, before)
+
+    def test_a_missing_status_reply_changes_nothing(self):
+        quad = FakeQuad()
+        quad.menu = quad.lost = True
+        quad.start()
+        monitor = Monitor(quad.port)
+        monitor.start()
+        time.sleep(0.5)
+        self.assertTrue(monitor.menu and monitor.lost)
+        quad.ignored = elrs_usb.MSP_STATUS_EX
+        time.sleep(1.5)
+        self.assertTrue(monitor.menu and monitor.lost)
+        self.assertEqual((monitor.state, monitor.menus, monitor.drops), ("running", 1, 1))
+        monitor.stopping.set()
+        monitor.join(2)
 
     def test_short_status_reply_has_no_flags(self):
         self.assertIsNone(arming_flags(b""))

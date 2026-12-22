@@ -29,7 +29,7 @@ try:
 except ImportError:
     hid = None  # everything works without it except naming the radio
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
@@ -545,9 +545,12 @@ class Monitor(threading.Thread):
                 self.speed_up(quad)
             if not misses and time.perf_counter() >= next_status:
                 next_status = time.perf_counter() + 0.2
-                flags = arming_flags(quad.ask(MSP_STATUS_EX)) or 0
-                lost, menu = bool(flags & RX_LOST_FLAGS), bool(flags & MENU_FLAG)
-                if menu:
+                flags = arming_flags(quad.ask(MSP_STATUS_EX))
+                if flags is None:  # no answer says nothing about the link or the menu
+                    lost, menu = self.lost, self.menu
+                else:
+                    lost, menu = bool(flags & RX_LOST_FLAGS), bool(flags & MENU_FLAG)
+                if menu and flags is not None:
                     self.menu_seen = time.perf_counter()
                 if menu != self.menu:
                     self.menus += menu
