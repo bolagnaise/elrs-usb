@@ -22,13 +22,23 @@ def read():
     sys.exit("Windows shows no joystick")
 
 
+def matches(sent, seen):
+    return all(abs((value - LOW) / (HIGH - LOW) - got / 65535) < 0.01
+               for value, got in zip(sent, (seen.x, seen.y, seen.z)))
+
+
 joystick = VJoy()
+read()  # Windows only starts listening to a joystick when something first asks for it
 for roll, pitch, throttle in ((LOW, HIGH, LOW), (CENTRE, CENTRE, CENTRE), (HIGH, LOW, HIGH)):
-    joystick.send((roll, pitch, CENTRE, throttle))
-    time.sleep(0.5)
-    seen = read()
+    deadline = time.monotonic() + 5
+    while True:
+        joystick.last.clear()  # send it again even though it hasn't changed
+        joystick.send((roll, pitch, CENTRE, throttle))
+        time.sleep(0.1)
+        seen = read()
+        if matches((roll, pitch, throttle), seen) or time.monotonic() > deadline:
+            break
     print(f"sent {roll, pitch, throttle}, a game sees {seen.x, seen.y, seen.z}")
-    for sent, got in ((roll, seen.x), (pitch, seen.y), (throttle, seen.z)):
-        if abs((sent - LOW) / (HIGH - LOW) - got / 65535) > 0.01:
-            sys.exit("The joystick doesn't match what was sent")
+    if not matches((roll, pitch, throttle), seen):
+        sys.exit("The joystick doesn't match what was sent")
 joystick.close()

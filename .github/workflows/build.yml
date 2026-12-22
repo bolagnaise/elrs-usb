@@ -32,7 +32,7 @@ jobs:
       matrix:
         include:
           - {os: windows-latest, file: ELRS-USB-Windows-Portable.exe}
-          - {os: macos-14, file: ELRS-USB-Mac-AppleSilicon.zip}
+          - {os: macos-15, file: ELRS-USB-Mac-AppleSilicon.zip}
           - {os: macos-15-intel, file: ELRS-USB-Mac-Intel.zip}
           - {os: ubuntu-22.04, file: ELRS-USB-Linux.tar.gz}
     runs-on: ${{ matrix.os }}
