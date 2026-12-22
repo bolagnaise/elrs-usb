@@ -9,7 +9,7 @@ from pathlib import Path
 import hid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from elrs_usb import CENTRE, HIGH, LOW, SmoothFeed, VJoy  # noqa: E402
+from elrs_usb import CENTRE, HIGH, LOW, Radio, SmoothFeed, VJoy, has_fine_axes  # noqa: E402
 
 
 class JoyInfo(ctypes.Structure):
@@ -45,6 +45,12 @@ for roll, pitch, throttle in ((LOW, HIGH, LOW), (CENTRE, CENTRE, CENTRE), (HIGH,
     if not matches((roll, pitch, throttle), seen):
         sys.exit("The joystick doesn't match what was sent")
 
+
+# The check for a quad that is a joystick itself, tried on the only joystick there is here.
+path = next(found["path"] for found in hid.enumerate(0x1234, 0xBEAD))
+if not has_fine_axes(Radio.descriptor(path)):
+    sys.exit("Couldn't see that vJoy has fine axes")
+print("vJoy is recognised as a fine joystick")
 
 # A 500 Hz radio link, handed over in bunches every 5 ms. Count what reaches a game's side of the driver.
 class Listener(threading.Thread):

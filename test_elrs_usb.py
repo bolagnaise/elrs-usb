@@ -96,6 +96,21 @@ class RadioOnUsb(unittest.TestCase):
         elrs_usb.hid.enumerate()
         self.assertTrue(Radio.can_share())
 
+    def test_joystick_kinds(self):
+        axes = bytes.fromhex("05010904a1010901a10009300931093209330935093409360937")
+        old = axes + bytes.fromhex("1581257f750895088102")
+        new = axes + bytes.fromhex("16e80326d007751095088102")
+        buttons = bytes.fromhex("05091901290815002501750195088102c0c0")
+        self.assertFalse(elrs_usb.has_fine_axes(old + buttons))
+        self.assertTrue(elrs_usb.has_fine_axes(new + buttons))
+        self.assertFalse(elrs_usb.has_fine_axes(b""))
+
+    @unittest.skipUnless(elrs_usb.hid, "needs hidapi")
+    def test_a_quad_that_is_not_a_joystick(self):
+        radio = Radio()
+        radio.start()
+        self.assertEqual(radio.find_quad(0x0483, "no such quad"), "none")
+
     def test_same_radio(self):
         def wave(n, shift):
             return 1500 + 400 * math.sin(n / 10 + shift)
@@ -122,6 +137,7 @@ class FakeQuad(threading.Thread):
         self.blocked, self.silent, self.menu = False, False, False
         self.ignored = None
         self.typed, self.saved, self.accepts = [], False, True
+        self.version, self.joystick = (4, 5, 1), "none"
 
     def run(self):
         while True:
@@ -166,12 +182,15 @@ class FakeQuad(threading.Thread):
                 time.sleep(0.5)
                 self.blocked = False
                 return
-            os.write(self.master, (b"serial_update_rate_hz set to 1000" if self.accepts else
-                                   b"###ERROR IN set: INVALID NAME: serial_update_rate_hz###") + b"\r\n\r\n# ")
+            name, value = line[4:-1].split(b" = ")
+            os.write(self.master, (name + b" set to " + value if self.accepts else
+                                   b"###ERROR IN set: INVALID NAME: " + name + b"###") + b"\r\n\r\n# ")
 
     def answer(self, command, payload):
         if command == elrs_usb.MSP_FC_VARIANT:
             return b"BTFL"
+        if command == elrs_usb.MSP_FC_VERSION:
+            return bytes(self.version)
         if command == elrs_usb.MSP_SET_ARMING_DISABLED:
             self.arming.append(payload[0])
             self.blocked = bool(payload[0])
@@ -328,7 +347,7 @@ class EndToEnd(unittest.TestCase):
         monitor.start()
         time.sleep(0.5)
         self.assertEqual(monitor.state, "running")
-        monitor.go_faster.set()
+        monitor.to_change = elrs_usb.FASTER
         deadline = time.monotonic() + 10
         while monitor.state != "restarting" and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -346,13 +365,65 @@ class EndToEnd(unittest.TestCase):
         quad, monitor = self.speed_up(accepts=True)
         self.assertEqual(quad.typed, ["set serial_update_rate_hz = 1000", "save"])
         self.assertTrue(quad.saved)
-        self.assertFalse(monitor.faster_failed)
+        self.assertEqual(monitor.outcome, "")
 
     def test_nothing_is_saved_if_the_setting_is_refused(self):
         quad, monitor = self.speed_up(accepts=False)
         self.assertEqual(quad.typed, ["set serial_update_rate_hz = 1000", "exit"])
         self.assertFalse(quad.saved)
-        self.assertTrue(monitor.faster_failed)
+        self.assertIn("nothing was changed", monitor.outcome)
+
+    def switch_to_joystick(self, becomes):
+        """Turn the quad into a joystick, on firmware whose joystick is fine, coarse or never appears."""
+        quad = FakeQuad()
+        quad.version = (27, 6, 0)
+        quad.start()
+
+        def find_quad(vid, serial_number):
+            switched = [line for line in quad.typed if line.startswith("set usb_hid_cdc")][-1:]
+            return becomes if switched == ["set usb_hid_cdc = ON"] else "none"
+
+        monitor = Monitor(quad.port, find_quad)
+        monitor.identity = (0x0483, "ABC")
+        monitor.start()
+        deadline = time.monotonic() + 10
+        while not monitor.could_be_joystick() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(monitor.could_be_joystick())
+        monitor.to_change = elrs_usb.NATIVE
+        lines = 2 if becomes == "fine" else 4
+        while (len(quad.typed) < lines or monitor.state != "running" or not monitor.native
+               or not monitor.outcome) and time.monotonic() < deadline + 10:
+            time.sleep(0.05)
+        self.assertEqual(monitor.state, "running")
+        monitor.stopping.set()
+        monitor.join(2)
+        return quad, monitor
+
+    def test_the_quad_becomes_a_joystick(self):
+        quad, monitor = self.switch_to_joystick("fine")
+        self.assertEqual(quad.typed, ["set usb_hid_cdc = ON", "save"])
+        self.assertEqual(monitor.native, "fine")
+        self.assertIn("now a joystick", monitor.outcome)
+
+    def test_an_old_joystick_is_turned_off_again(self):
+        quad, monitor = self.switch_to_joystick("coarse")
+        self.assertEqual(quad.typed, ["set usb_hid_cdc = ON", "save", "set usb_hid_cdc = OFF", "save"])
+        self.assertEqual(monitor.native, "none")
+        self.assertIn("turned off again", monitor.outcome)
+
+    def test_joystick_is_only_offered_on_new_enough_betaflight(self):
+        monitor = Monitor("none")
+        monitor.betaflight, monitor.state, monitor.native = True, "running", "none"
+        monitor.running_since = time.perf_counter() - 3
+        for version, offered in (((4, 5), False), ((25, 12), False), ((26, 12), False), ((27, 6), True), ((28, 6), True)):
+            monitor.version = version
+            with self.subTest(version):
+                self.assertEqual(monitor.could_be_joystick(), offered)
+        for native in ("fine", "coarse", "unknown", None):
+            monitor.native = native
+            with self.subTest(native):
+                self.assertFalse(monitor.could_be_joystick())
 
     def test_speed_is_only_offered_when_slow_and_safe(self):
         monitor = Monitor("none")

@@ -9,6 +9,7 @@ import ctypes
 import errno
 import math
 import os
+import queue
 import random
 import struct
 import sys
@@ -30,20 +31,25 @@ try:
 except ImportError:
     hid = None  # everything works without it except naming the radio
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
 TRAVEL = HIGH - LOW
 CENTRE = 1500
 NO_JUMPS = (0,) * len(STICKS)
-FASTER = 1000  # how often to have Betaflight look at USB; it starts out at 100
+FASTER = "serial_update_rate_hz", "1000"  # how often Betaflight looks at USB; it starts out at 100
+NATIVE, NOT_NATIVE = ("usb_hid_cdc", "ON"), ("usb_hid_cdc", "OFF")  # the quad is a USB joystick itself
 
-MSP_FC_VARIANT, MSP_SET_ARMING_DISABLED = 2, 99
+MSP_FC_VARIANT, MSP_FC_VERSION, MSP_SET_ARMING_DISABLED = 2, 3, 99
 MSP_RC, MSP_ANALOG, MSP_STATUS_EX = 105, 110, 150
 RX_LOST_FLAGS = 0b110  # Betaflight "FAILSAFE" and "RX_FAILSAFE" arming flags
 MENU_FLAG = 1 << 14  # the on-screen menu is open, and the sticks are working it
 MSP_BLOCK_FLAG = 1 << 16  # set by MSP_SET_ARMING_DISABLED, forgotten when the quad restarts
+# Betaflight's own joystick used to have 255 steps and about 60 to 125 updates a second. Pull request
+# 16228 gives it 1000 of each. It was written for 2027.6, so earlier versions are never offered it, and
+# the joystick itself is checked after switching, because an early 2027.6 may not have it either.
+FINE_JOYSTICK_SINCE = (27, 6)
 FLIGHT_CONTROLLER_VIDS = {0x0483, 0x2E3C, 0x28E9, 0x314B}  # ST, Artery, GD, APM
 
 DEMO = "Demo (no quad needed)"
@@ -131,16 +137,15 @@ class Quad:
             answer += self.serial.read(max(1, self.serial.in_waiting))
         return answer
 
-    def read_faster(self):
-        """Save a faster USB rate and restart the quad. Returns whether it was saved, or
+    def change_setting(self, name, value):
+        """Save one Betaflight setting and restart the quad. Returns whether it was saved, or
         None if the command line didn't open, in which case nothing has happened."""
         prompt = b"\n# "
         self.serial.reset_input_buffer()
         if prompt not in self.command_line(b"#", [prompt]):  # it stays shut on an armed quad
             return None
-        name = b"serial_update_rate_hz"
-        answer = self.command_line(b"set %s = %d\r" % (name, FASTER), [prompt])
-        accepted = b"%s set to %d" % (name, FASTER) in answer
+        answer = self.command_line(f"set {name} = {value}\r".encode(), [prompt])
+        accepted = f"{name} set to {value}".encode() in answer
         try:
             # Leaving without saving also restarts the quad.
             self.command_line(b"save\r" if accepted else b"exit\r", [b"Rebooting"])
@@ -300,6 +305,50 @@ class Radio(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.model, self.channels = "", None
+        self.questions = queue.Queue()
+
+    def find_quad(self, vid, serial_number):
+        """Is this quad a USB joystick itself? "fine", "coarse", "none", or "unknown".
+
+        Asked from other threads but answered on this one, because a Mac only
+        notices new devices on the thread that looked first.
+        """
+        if not hid:
+            return "unknown"
+        answer = queue.Queue()
+        self.questions.put((vid, serial_number, answer))
+        try:
+            return answer.get(timeout=5)
+        except queue.Empty:
+            return "unknown"
+
+    def answer_questions(self, wait=0.0):
+        try:
+            vid, serial_number, answer = self.questions.get(wait > 0, wait or None)
+        except queue.Empty:
+            return
+        try:
+            paths = [found["path"] for found in hid.enumerate(vid, 0)
+                     if (found["serial_number"] or "").casefold() == serial_number.casefold()]
+            answer.put(("fine" if has_fine_axes(self.descriptor(paths[0])) else "coarse") if paths else "none")
+        except (OSError, ValueError):
+            answer.put("unknown")
+
+    @classmethod
+    def descriptor(cls, path):
+        """The joystick's own description of its axes."""
+        if sys.platform.startswith("linux"):  # anyone may read it here, without opening the joystick
+            with open(f"/sys/class/hidraw/{os.path.basename(os.fsdecode(path))}/device/report_descriptor",
+                      "rb") as file:
+                return file.read()
+        if not cls.can_share():
+            raise OSError("opening it would take it away from games")
+        device = hid.device()
+        try:
+            device.open_path(path)
+            return bytes(device.get_report_descriptor())
+        finally:
+            device.close()
 
     def run(self):
         while hid:
@@ -312,6 +361,7 @@ class Radio(threading.Thread):
                     device = hid.device()
                     device.open_path(found["path"])
                     while True:
+                        self.answer_questions()
                         report = device.read(64, 1000)
                         if report:
                             self.channels = self.decode(bytes(report))
@@ -321,7 +371,7 @@ class Radio(threading.Thread):
                 if device:
                     device.close()
             self.channels = None
-            time.sleep(1)
+            self.answer_questions(wait=1)
 
     @staticmethod
     def can_share():
@@ -341,6 +391,22 @@ class Radio(threading.Thread):
         if len(report) < 19:
             return None
         return tuple(LOW + raw / 2 for raw in struct.unpack_from("<8H", report, 3))
+
+
+def has_fine_axes(descriptor):
+    """Does a USB joystick describe axes with more than 8 bits?"""
+    at, page, size = 0, 0, 0
+    while at < len(descriptor):
+        kind, length = descriptor[at] & 0xFC, (0, 1, 2, 4)[descriptor[at] & 3]
+        value = int.from_bytes(descriptor[at + 1:at + 1 + length], "little")
+        if kind == 0x04:
+            page = value
+        elif kind == 0x74:
+            size = value
+        elif kind == 0x80 and page == 1 and size > 8:  # an input made of generic desktop axes
+            return True
+        at += 1 + length
+    return False
 
 
 def same_radio(history):
@@ -459,16 +525,18 @@ class Monitor(threading.Thread):
 
     COLUMNS, SECONDS = 400, 10
 
-    def __init__(self, port):
+    def __init__(self, port, find_quad=None):
         super().__init__(daemon=True)
         self.port = port
-        self.identity = next(((p.vid, p.pid, p.serial_number) for p in list_ports.comports()
-                              if p.device == port), None)
+        self.identity = next((self.identify(p) for p in list_ports.comports() if p.device == port), None)
+        self.find_quad = find_quad
+        self.version = (0, 0)
+        self.native = None  # what find_quad says, or None while we don't know yet
         self.start_time = 0.0
         self.lock = threading.Lock()
         self.stopping = threading.Event()
-        self.go_faster = threading.Event()
-        self.faster_failed = False
+        self.to_change = None  # a setting to change, as (name, value)
+        self.outcome = ""  # something to tell the user about a change
         self.betaflight, self.running_since = False, math.inf
         self.threshold = TRAVEL * 0.02
         self.joystick = None
@@ -497,17 +565,20 @@ class Monitor(threading.Thread):
         try:
             quad = self.open(self.port)
             self.betaflight = quad.ask(MSP_FC_VARIANT) == b"BTFL"
+            self.version = tuple((quad.ask(MSP_FC_VERSION) or b"\0\0")[:2])
             self.block_arming(quad)
+            self.look_for_joystick()
             while True:
                 self.state = "running"
                 self.running_since = time.perf_counter()
                 try:
                     self.poll(quad)
                     break
-                except Restarting:
+                except Restarting as restart:
                     quad = self.reconnect(quad, planned=True)
                     if not quad:
                         break
+                    self.look_for_joystick(just_switched=restart.args == (NATIVE,))
                 except (serial.SerialException, OSError, UsbLost):
                     quad = self.reconnect(quad)
                     if not quad:
@@ -526,6 +597,11 @@ class Monitor(threading.Thread):
                     pass
                 self.close_quietly(quad)
             self.set_joystick(None)
+
+    @staticmethod
+    def identify(port):
+        """The serial number stays the same when the quad becomes a joystick, but the product number doesn't."""
+        return (port.vid, port.serial_number) if port.serial_number else (port.vid, port.pid, None)
 
     @staticmethod
     def explain(error):
@@ -562,18 +638,54 @@ class Monitor(threading.Thread):
         """Stop the arm switch from arming the quad while it is on the desk."""
         self.arming_blocked = quad.ask(MSP_SET_ARMING_DISABLED, b"\x01\x00") is not None
 
-    def could_be_faster(self):
-        """Is the quad answering at Betaflight's slow default, and is it safe to change that?"""
+    def can_change_settings(self):
+        """Saving would also save anything the sticks changed in the menu."""
         return (self.betaflight and self.port != DEMO and self.state == "running"
-                and time.perf_counter() - self.running_since > 2 and 0 < self.rate < 150
-                and not self.menus)  # saving would also save anything the sticks changed in the menu
+                and time.perf_counter() - self.running_since > 2 and not self.menus and not self.to_change)
 
-    def speed_up(self, quad):
+    def could_be_faster(self):
+        """Is the quad answering at Betaflight's slow default?"""
+        return self.can_change_settings() and 0 < self.rate < 150
+
+    def could_be_joystick(self):
+        """Could the quad be a good USB joystick by itself, without vJoy?"""
+        return self.can_change_settings() and self.version >= FINE_JOYSTICK_SINCE and self.native == "none"
+
+    def look_for_joystick(self, just_switched=False):
+        """Find out, in the background, whether the quad is a USB joystick itself."""
+        self.native = None
+        if not self.find_quad or not self.identity or len(self.identity) != 2:
+            self.native = "unknown"
+            return
+
+        def look():
+            deadline = time.perf_counter() + 20  # a computer can take a while over a new device
+            answer = self.find_quad(*self.identity)
+            while (just_switched and answer in ("none", "unknown") and time.perf_counter() < deadline
+                   and not self.stopping.wait(0.5)):
+                answer = self.find_quad(*self.identity)
+            if just_switched and not self.stopping.is_set():
+                if answer == "fine":
+                    self.outcome = ("Your quad is now a joystick. Choose it in your sim and calibrate it. Keep "
+                                    "ELRS USB open, so your arm switch can't arm the quad.")
+                else:
+                    self.outcome = "This Betaflight doesn't have the better joystick yet, so it was turned off again."
+                    self.to_change = NOT_NATIVE
+            self.native = answer
+
+        threading.Thread(target=look, daemon=True).start()
+
+    def change_setting(self, quad):
+        """Save the wanted setting, which restarts the quad."""
+        change, self.to_change = self.to_change, None
         time.sleep(0.3)  # let it finish answering what we have already asked
-        saved = quad.read_faster()
-        self.faster_failed = not saved
+        saved = quad.change_setting(*change)
+        if not saved:
+            self.outcome = (f"The quad didn't accept {change[0]} = {change[1]}, so nothing was changed." if
+                            change != NOT_NATIVE else "The joystick couldn't be turned off again. In Betaflight's "
+                            "CLI, enter: set usb_hid_cdc = OFF, then save.")
         if saved is not None:
-            raise Restarting
+            raise Restarting(change if saved else None)
 
     def reconnect(self, quad, planned=False):
         """Wait for the quad to come back on USB. Returns None if told to stop."""
@@ -589,7 +701,7 @@ class Monitor(threading.Thread):
         while not self.stopping.wait(0.25):
             ports = [self.port] + [p.device for p in list_ports.comports()  # it may be renumbered
                                    if self.identity and p.device != self.port
-                                   and (p.vid, p.pid, p.serial_number) == self.identity]
+                                   and self.identify(p) == self.identity]
             for port in ports:
                 quad = None
                 try:
@@ -634,9 +746,8 @@ class Monitor(threading.Thread):
         next_status, recent, silences = 0.0, deque(), 0
         waiting = after_status = 0  # readings asked for in all, and since the last status request
         while not self.stopping.is_set():
-            if self.go_faster.is_set():
-                self.go_faster.clear()
-                self.speed_up(quad)
+            if self.to_change:
+                self.change_setting(quad)
                 waiting = 0
             requests = []
             if time.perf_counter() >= next_status:
@@ -807,8 +918,8 @@ class App:
         self.games = ttk.Label(bottom, foreground=DIM)
         self.get_driver = ttk.Button(bottom, text="Get the driver for games",
                                      command=lambda: webbrowser.open(DOWNLOADS))
-        if WINDOWS:
-            self.games.pack(side="left", padx=(24, 8))
+        self.go_native = ttk.Button(bottom, text="Make the quad a joystick", command=self.offer_native)
+        self.games.pack(side="left", padx=(24, 8))
         self.next_try, self.offered = 0.0, False
         self.save = ttk.Button(bottom, text="Save log…", command=self.save_log)
         self.save.pack(side="right")
@@ -849,15 +960,21 @@ class App:
             return
         self.find_ports()
         self.next_try, self.offered = 0.0, False
-        self.monitor = Monitor(self.ports[self.port.get()])
+        self.monitor = Monitor(self.ports[self.port.get()], self.radio.find_quad)
         self.monitor.start()
 
     def feed_games(self):
-        """Games always see the connected quad as a joystick, as soon as vJoy is available."""
+        """Games always see the connected quad: as itself if it can be a good joystick, or through vJoy."""
         monitor = self.monitor
         if not self.running() or monitor.stopping.is_set():
             self.show_games("")
-        elif not monitor.joystick and monitor.state == "running" and time.monotonic() >= self.next_try:
+        elif monitor.state != "running" or monitor.native is None:
+            pass  # wait until we know
+        elif monitor.native == "fine":
+            if monitor.joystick:
+                monitor.set_joystick(None)  # or games would see the quad twice
+            self.show_games("Games see your quad as a joystick", GOOD)
+        elif WINDOWS and not monitor.joystick and time.monotonic() >= self.next_try:
             self.next_try = time.monotonic() + 3
             try:
                 monitor.set_joystick(VJoy())
@@ -865,36 +982,56 @@ class App:
                 self.say("Before you fly a sim, turn off Betaflight's stick commands, or your sticks "
                          "can change the quad's settings. See the README.")
             except VJoyMissing:
-                self.show_games("Games can't see this yet", WARN, need_driver=True)
+                self.show_games("Games can't see this yet", WARN,
+                                need_driver=not monitor.could_be_joystick())  # that way needs no driver
             except (RuntimeError, OSError) as error:
                 self.show_games(f"Games can't see this: {error}", WARN)
+        self.show_button(self.go_native, self.running() and monitor.could_be_joystick())
+
+    def offer_native(self):
+        monitor = self.monitor
+        if messagebox.askyesno(
+                "Make the quad a joystick?",
+                "Your Betaflight version can probably be a fast, precise joystick by itself, without vJoy.\n\n"
+                "This changes one setting on the quad (usb_hid_cdc = ON), saves it and restarts the quad. ELRS USB "
+                "then checks the joystick, and turns it off again if it isn't the better kind.\n\nDo it now?"):
+            self.change(monitor, NATIVE, monitor.could_be_joystick())
+
+    def change(self, monitor, setting, still_possible):
+        if self.monitor is monitor and still_possible:
+            monitor.to_change = setting
+        else:
+            self.say("The quad was disconnected or its menu was opened, so nothing was changed.")
 
     def offer_speed(self):
         """Ask before changing a setting on someone's quad."""
         monitor = self.monitor
-        if monitor.faster_failed:
-            monitor.faster_failed = False
-            self.say("The quad didn't accept the faster rate, so its settings were left alone.")
+        if monitor.outcome:
+            self.say(monitor.outcome, 15)
+            monitor.outcome = ""
         if self.offered or not monitor.could_be_faster():
             return
         self.offered = True
+        better = "a better jitter test" if monitor.native == "fine" else (
+            "smoother control in games and a better jitter test")
         if messagebox.askyesno(
                 "Make it faster?",
                 f"Your quad sends {monitor.rate} stick readings a second, which is Betaflight's default. "
-                "ELRS USB can speed that up, for smoother control in games and a better jitter test.\n\n"
-                f"This changes one setting on the quad (serial_update_rate_hz = {FASTER}), saves it and "
+                f"ELRS USB can speed that up, for {better}.\n\n"
+                f"This changes one setting on the quad ({' = '.join(FASTER)}), saves it and "
                 "restarts the quad. You only need to do it once.\n\nSpeed it up now?"):
-            if self.monitor is monitor and monitor.could_be_faster():
-                monitor.go_faster.set()
-            else:
-                self.say("The quad was disconnected or its menu was opened, so nothing was changed.")
+            self.change(monitor, FASTER, monitor.could_be_faster())
 
     def show_games(self, text, colour=DIM, need_driver=False):
         self.games.config(text=text, foreground=colour)
-        if need_driver:
-            self.get_driver.pack(side="left")
-        else:
-            self.get_driver.pack_forget()
+        self.show_button(self.get_driver, need_driver)
+
+    @staticmethod
+    def show_button(button, wanted):
+        if wanted and not button.winfo_manager():
+            button.pack(side="left", padx=(0, 8))
+        elif not wanted and button.winfo_manager():
+            button.pack_forget()
 
     def clear(self):
         if self.monitor:
@@ -913,8 +1050,8 @@ class App:
             except OSError as error:
                 self.say(f"Couldn't save the log: {error.strerror}")
 
-    def say(self, text):
-        self.note, self.note_until = text, time.monotonic() + 8
+    def say(self, text, seconds=8):
+        self.note, self.note_until = text, time.monotonic() + seconds
 
     def describe_radio(self):
         name, channels, monitor = self.radio.model, self.radio.channels, self.monitor
@@ -938,8 +1075,7 @@ class App:
     def refresh(self):
         monitor = self.monitor
         self.connect["text"] = "Disconnect" if self.running() else "Connect"
-        if WINDOWS:
-            self.feed_games()
+        self.feed_games()
         verdict, colour = "Plug your quad in and press Connect", TEXT
         hint = ("Take the props off and leave the battery unplugged. Turn your radio on. "
                 "Test one stick at a time: some combinations are Betaflight commands.")
@@ -956,7 +1092,7 @@ class App:
                 hint = "This is the USB connection, not the radio link. " + self.usb_summary(monitor)
                 link, link_colour = "NO USB", WARN
             elif monitor.state == "restarting":
-                verdict, hint = "Speeding up the quad. It's restarting…", "This takes a few seconds."
+                verdict, hint = "Changing the quad's setting. It's restarting…", "This takes a few seconds."
             elif monitor.state != "stopped":
                 verdict = monitor.message
                 colour = BAD if monitor.state == "error" else TEXT

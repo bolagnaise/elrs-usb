@@ -89,7 +89,13 @@ Then unplug the drone, plug it in again and choose it in the simulator. ELRS USB
 
 In current Betaflight releases, each stick has only 255 steps and updates about 60 to 125 times a second, depending on the flight controller. ELRS USB passes on every step and keeps up with a 500 Hz link.
 
-**This is about to get much better.** A proposed Betaflight change, [#16228](https://github.com/betaflight/betaflight/pull/16228), gives each stick its full 1000 steps and lets the computer read it 1000 times a second. Once your drone runs a version that includes it, this will be the simplest way to fly a sim on any system. Calibrate the joystick again after updating.
+**This is about to get much better.** A proposed Betaflight change, [#16228](https://github.com/betaflight/betaflight/pull/16228), gives each stick its full 1000 steps and lets the computer read it 1000 times a second. It isn't in a Betaflight release yet. Once your drone runs a version that has it, this is the simplest way to fly a sim on any system, and you won't need the command line:
+
+1. Connect in ELRS USB and press **Make the quad a joystick**. The button only appears if your Betaflight is new enough (2027.6 or later).
+2. ELRS USB changes the setting, restarts the drone and checks the joystick. If it turns out to be the older kind, it turns it off again.
+3. Choose the drone in your simulator and calibrate it. Keep ELRS USB open, because it stops your arm switch from arming the drone, which would also stop the joystick.
+
+To go back, enter `set usb_hid_cdc = OFF` and then `save` in the Betaflight CLI.
 
 ## Stick commands
 
@@ -135,7 +141,7 @@ Then plug the radio in again. Without this you still see the radio's name.
 
 ## What it does to your drone
 
-ELRS USB reads the sticks, link status and signal strength. The only setting it can change is the [USB reading rate](#catch-more-jumps), and it always asks first. Your sticks can change others: see [Stick commands](#stick-commands). While connected, it asks the drone to refuse to arm, and it lifts that when you disconnect. If the program is closed by force, unplug the drone to clear it.
+ELRS USB reads the sticks, link status and signal strength. It can change two settings, the [USB reading rate](#catch-more-jumps) and the [drone's own joystick](#windows-mac-or-linux-with-betaflight-alone), and it always asks first. Your sticks can change others: see [Stick commands](#stick-commands). While connected, it asks the drone to refuse to arm, and it lifts that when you disconnect. If the program is closed by force, unplug the drone to clear it.
 
 ## Run from source
 
