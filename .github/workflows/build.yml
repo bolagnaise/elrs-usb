@@ -45,7 +45,7 @@ jobs:
       - name: Test against a simulated quad
         if: runner.os != 'Windows'
         run: python -m unittest -v
-      - run: pyinstaller --windowed --name ELRS-USB ${{ runner.os == 'macOS' && '--onedir --osx-bundle-identifier io.github.bolagnaise.elrs-usb' || '--onefile' }} elrs_usb.py
+      - run: pyinstaller --windowed --name ELRS-USB ${{ runner.os == 'macOS' && '--onedir --osx-bundle-identifier io.github.bolagnaise.elrs-usb' || '--onefile' }} --icon icon/${{ runner.os == 'macOS' && 'icon.icns' || 'icon.ico' }} --add-data icon/icon.ico:icon --add-data icon/icon.png:icon elrs_usb.py
 
       - name: Start it (Windows)
         if: runner.os == 'Windows'

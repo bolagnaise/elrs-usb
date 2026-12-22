@@ -1,4 +1,4 @@
-# ELRS USB
+# <img src="icon/icon.png" width="48" alt=""> ELRS USB
 
 **Use your drone as an ExpressLRS receiver for your computer.** Fly simulators through it, or check whether your sticks are jittering.
 
@@ -69,7 +69,7 @@ There are two ways. **Read [Stick commands](#stick-commands) first**, because fl
 
 1. Install with `ELRS-USB-Windows-Setup.exe` and keep the vJoy driver ticked.
 2. [Turn off stick commands](#stick-commands) on the drone.
-3. Connect to the drone and tick **Use as joystick for sims (vJoy)**.
+3. Open ELRS USB and connect to the drone. The bottom of the window says when games can see it.
 4. In the simulator, choose **vJoy Device** and calibrate it.
 
 Leave ELRS USB open while you fly. For smoother control, [raise the reading rate](#catch-more-jumps) too.
@@ -111,7 +111,8 @@ If that happens, stop moving the sticks and unplug the drone, which leaves the m
 | Amber band, "USB dropped out" | The computer lost the drone. ELRS USB reconnects by itself, then says whether the drone kept running (suspect the cable or USB port) or restarted (suspect its power, or the [menu](#stick-commands)). |
 | "No flight controller answered on this port" | It's the wrong port, or the drone isn't running Betaflight. |
 | "Another program is using this port" | Close Betaflight Configurator. |
-| "The vJoy driver isn't installed" | Run `ELRS-USB-Windows-Setup.exe`. |
+| "Games can't see this yet" | The vJoy driver isn't installed. Run `ELRS-USB-Windows-Setup.exe`. |
+| "another program is using vJoy" | Close other programs that feed vJoy, including a second ELRS USB. |
 
 ### Linux setup
 

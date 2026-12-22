@@ -16,7 +16,7 @@ import time
 import tkinter as tk
 import webbrowser
 from collections import deque
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
 
 import serial
 from serial.tools import list_ports
@@ -29,7 +29,7 @@ try:
 except ImportError:
     hid = None  # everything works without it except naming the radio
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
@@ -313,12 +313,14 @@ class VJoy:
             raise VJoyMissing("The vJoy driver isn't installed.")
         self.dll = ctypes.CDLL(path)
         if not self.dll.vJoyEnabled():
-            raise RuntimeError("vJoy is installed but turned off.")
+            raise RuntimeError("vJoy is turned off.")
         if not self.dll.AcquireVJD(1):
-            raise RuntimeError("vJoy device 1 is missing or another program is using it.")
-        self.last = {}
+            raise RuntimeError("another program is using vJoy.")
+        self.last, self.repeat_at = {}, 0.0
 
     def send(self, channels):
+        if time.monotonic() >= self.repeat_at:  # so a game opened later sees where the sticks are
+            self.last, self.repeat_at = {}, time.monotonic() + 0.5
         for index, (axis, value) in enumerate(zip(self.AXES, channels)):
             if self.last.get(index) != value:
                 self.last[index] = value
@@ -585,6 +587,7 @@ class App:
     def __init__(self, root):
         self.root, self.monitor = root, None
         root.title(f"ELRS USB {VERSION}")
+        self.set_icon()
         root.configure(bg=BG)
         root.geometry("980x720")
         root.minsize(760, 560)
@@ -594,9 +597,6 @@ class App:
         style.configure(".", background=BG, foreground=TEXT, font=(FONT, 10))
         style.configure("TButton", background=PANEL, bordercolor=GRID, padding=(12, 5))
         style.map("TButton", background=[("active", GRID)], foreground=[("disabled", DIM)])
-        style.configure("TCheckbutton", background=BG, indicatorcolor=PANEL)
-        style.map("TCheckbutton", background=[("active", BG)],
-                  indicatorcolor=[("selected", LINE)], foreground=[("disabled", DIM)])
         for kind in ("TCombobox", "TSpinbox"):
             style.configure(kind, fieldbackground=PANEL, background=PANEL, arrowcolor=TEXT)
             style.map(kind, fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)])
@@ -631,11 +631,13 @@ class App:
         ttk.Spinbox(bottom, from_=1, to=20, width=4, state="readonly",
                     textvariable=self.sensitivity).pack(side="left", padx=6)
         ttk.Label(bottom, text="% of travel").pack(side="left")
-        self.joystick_on = tk.BooleanVar()
-        self.joystick = ttk.Checkbutton(bottom, text="Use as joystick for sims (vJoy)",
-                                        variable=self.joystick_on, command=self.toggle_joystick)
-        if WINDOWS:  # vJoy only exists there; the README has a way that works everywhere
-            self.joystick.pack(side="left", padx=24)
+        # vJoy only exists on Windows; the README has a way that works everywhere.
+        self.games = ttk.Label(bottom, foreground=DIM)
+        self.get_driver = ttk.Button(bottom, text="Get the driver for games",
+                                     command=lambda: webbrowser.open(DOWNLOADS))
+        if WINDOWS:
+            self.games.pack(side="left", padx=(24, 8))
+        self.next_try = 0.0
         self.save = ttk.Button(bottom, text="Save log…", command=self.save_log)
         self.save.pack(side="right")
         self.reset = ttk.Button(bottom, text="Reset counts", command=self.clear)
@@ -647,6 +649,16 @@ class App:
         self.note, self.note_until = "", 0
         self.find_ports()
         self.refresh()
+
+    def set_icon(self):
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon")
+        try:
+            if WINDOWS:
+                self.root.iconbitmap(default=os.path.join(folder, "icon.ico"))
+            elif sys.platform != "darwin":  # a Mac app takes its icon from the bundle
+                self.root.iconphoto(True, tk.PhotoImage(file=os.path.join(folder, "icon.png")))
+        except tk.TclError:
+            pass  # only the icon is missing
 
     def find_ports(self):
         found = sorted(list_ports.comports(), key=lambda p: p.vid not in FLIGHT_CONTROLLER_VIDS)
@@ -664,30 +676,33 @@ class App:
             self.monitor.stopping.set()
             return
         self.find_ports()
-        self.joystick_on.set(False)
+        self.next_try = 0.0
         self.monitor = Monitor(self.ports[self.port.get()])
         self.monitor.start()
 
-    def toggle_joystick(self):
-        if not self.running():
-            self.joystick_on.set(False)
-            self.say("Connect to the quad first, then turn the joystick on.")
-            return
-        try:
-            self.monitor.set_joystick(VJoy() if self.joystick_on.get() else None)
-            if self.joystick_on.get():
-                self.say("Pick \"vJoy Device\" in your sim. First turn off Betaflight's stick commands, "
-                         "or flying can change the quad's settings: see the README.")
-        except VJoyMissing as error:
-            self.joystick_on.set(False)
-            self.say(f"{error} Run ELRS-USB-Windows-Setup.exe to add it.")
-            if messagebox.askyesno("vJoy driver needed", "Games can't see your drone yet, because the vJoy "
-                                   "driver isn't installed.\n\nELRS-USB-Windows-Setup.exe installs it for you. "
-                                   "Open the download page?"):
-                webbrowser.open(DOWNLOADS)
-        except (RuntimeError, OSError) as error:
-            self.joystick_on.set(False)
-            self.say(str(error))
+    def feed_games(self):
+        """Games always see the connected quad as a joystick, as soon as vJoy is available."""
+        monitor = self.monitor
+        if not self.running() or monitor.stopping.is_set():
+            self.show_games("")
+        elif not monitor.joystick and monitor.state == "running" and time.monotonic() >= self.next_try:
+            self.next_try = time.monotonic() + 3
+            try:
+                monitor.set_joystick(VJoy())
+                self.show_games("Games see this as \"vJoy Device\"", GOOD)
+                self.say("Before you fly a sim, turn off Betaflight's stick commands, or your sticks "
+                         "can change the quad's settings. See the README.")
+            except VJoyMissing:
+                self.show_games("Games can't see this yet", WARN, need_driver=True)
+            except (RuntimeError, OSError) as error:
+                self.show_games(f"Games can't see this: {error}", WARN)
+
+    def show_games(self, text, colour=DIM, need_driver=False):
+        self.games.config(text=text, foreground=colour)
+        if need_driver:
+            self.get_driver.pack(side="left")
+        else:
+            self.get_driver.pack_forget()
 
     def clear(self):
         if self.monitor:
@@ -731,8 +746,8 @@ class App:
     def refresh(self):
         monitor = self.monitor
         self.connect["text"] = "Disconnect" if self.running() else "Connect"
-        if not self.running():
-            self.joystick_on.set(False)
+        if WINDOWS:
+            self.feed_games()
         verdict, colour = "Plug your quad in and press Connect", TEXT
         hint = ("Take the props off and leave the battery unplugged. Turn your radio on. "
                 "Test one stick at a time: some combinations are Betaflight commands.")

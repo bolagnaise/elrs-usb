@@ -18,6 +18,7 @@ SourceDir=..
 OutputDir=.
 OutputBaseFilename=ELRS-USB-Windows-Setup
 WizardStyle=modern
+SetupIconFile=icon\icon.ico
 UninstallDisplayIcon={app}\ELRS-USB.exe
 
 [Tasks]
