@@ -1,0 +1,123 @@
+import math
+import os
+import pty
+import struct
+import threading
+import time
+import unittest
+
+import elrs_usb
+from elrs_usb import JumpDetector, Monitor, link_is_lost
+
+THRESHOLD = elrs_usb.TRAVEL * 0.02
+
+
+def count(samples, rate):
+    detector = JumpDetector()
+    return sum(1 for n, v in enumerate(samples) if detector.add(n / rate, v, THRESHOLD))
+
+
+def sweep(rate, hertz, seconds=20):
+    return [round(1500 + 500 * math.sin(2 * math.pi * hertz * n / rate)) for n in range(rate * seconds)]
+
+
+class Jumps(unittest.TestCase):
+    def test_smooth_movement_is_clean(self):
+        for rate in (100, 250, 500, 1000):
+            for hertz in (0.2, 1, 2):
+                with self.subTest(rate=rate, hertz=hertz):
+                    self.assertEqual(count(sweep(rate, hertz), rate), 0)
+
+    def test_spikes_are_each_counted_once(self):
+        for rate in (100, 500, 1000):
+            for width in (1, 2):
+                samples = sweep(rate, 0.3)
+                for n in range(50, 19 * rate + 51, rate):
+                    for k in range(width):
+                        samples[n + k] += 60 if n % (2 * rate) else -60
+                with self.subTest(rate=rate, width=width):
+                    self.assertEqual(count(samples, rate), 20)
+
+    def test_a_fast_move_that_stays_is_not_a_jump(self):
+        self.assertEqual(count([1000] * 50 + [2000] * 50, 100), 0)
+
+    def test_size(self):
+        detector = JumpDetector()
+        sizes = [detector.add(n / 100, v, THRESHOLD) for n, v in enumerate([1500, 1500, 1570, 1500])]
+        self.assertEqual(sizes, [0, 0, 0, 70])
+
+
+class FakeQuad(threading.Thread):
+    """Answers MSP like Betaflight does, on a real (pseudo) serial port."""
+
+    def __init__(self, version=b"BTFL"):
+        super().__init__(daemon=True)
+        self.master, slave = pty.openpty()
+        import tty
+        tty.setraw(slave)
+        self.port = os.ttyname(slave)
+        self.arming, self.reads, self.lost = [], 0, False
+
+    def run(self):
+        while True:
+            try:
+                head = os.read(self.master, 5)
+                size, command = head[3], head[4]
+                rest = b""
+                while len(rest) < size + 1:
+                    rest += os.read(self.master, size + 1 - len(rest))
+            except (OSError, IndexError):
+                return
+            reply = self.answer(command, rest[:-1])
+            frame = bytes([len(reply), command]) + reply
+            checksum = 0
+            for byte in frame:
+                checksum ^= byte
+            os.write(self.master, b"boot noise$M>" + frame + bytes([checksum]))
+
+    def answer(self, command, payload):
+        if command == elrs_usb.MSP_FC_VARIANT:
+            return b"BTFL"
+        if command == elrs_usb.MSP_SET_ARMING_DISABLED:
+            self.arming.append(payload[0])
+            return b""
+        if command == elrs_usb.MSP_ANALOG:
+            return struct.pack("<BHHhH", 0, 0, 1023, 0, 0)
+        if command == elrs_usb.MSP_STATUS_EX:
+            # 13 fixed bytes, 2 profile bytes, 2 extra flight-mode bytes, then arming flags
+            return bytes(15) + b"\x02\xff\xff" + struct.pack("<BI", 29, 4 if self.lost else 1) + bytes(6)
+        time.sleep(0.005)
+        self.reads += 1
+        yaw = 1560 if self.reads % 50 == 0 else 1500
+        return struct.pack("<16H", 1500, 1500, yaw, 1000, *[1800] * 12)
+
+
+class EndToEnd(unittest.TestCase):
+    def test_reads_counts_and_blocks_arming(self):
+        quad = FakeQuad()
+        quad.start()
+        monitor = Monitor(quad.port)
+        monitor.start()
+        time.sleep(2)
+        self.assertEqual(monitor.state, "running", monitor.message)
+        self.assertGreater(monitor.jumps[2], 2)
+        self.assertEqual([monitor.jumps[i] for i in (0, 1, 3)], [0, 0, 0])
+        self.assertEqual(monitor.rssi, 100)
+        self.assertFalse(monitor.lost)
+        quad.lost = True
+        time.sleep(0.6)
+        self.assertTrue(monitor.lost)
+        self.assertEqual(monitor.drops, 1)
+        path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "elrs-usb-test.csv")
+        self.assertGreater(monitor.save(path), 100)
+        monitor.stopping.set()
+        monitor.join(2)
+        self.assertEqual(quad.arming, [1, 0])
+
+    def test_short_status_reply_is_not_a_lost_link(self):
+        self.assertFalse(link_is_lost(b""))
+        self.assertFalse(link_is_lost(bytes(16)))
+
+
+if __name__ == "__main__":
+    unittest.main()

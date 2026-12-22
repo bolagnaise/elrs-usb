@@ -1,0 +1,566 @@
+"""ELRS USB: see the stick positions your quad really receives over ExpressLRS.
+
+Plug a Betaflight quad into USB, turn the radio on, and this shows every stick
+live, counts false jumps, and can pass the sticks to a simulator through vJoy.
+"""
+import csv
+import ctypes
+import math
+import os
+import random
+import struct
+import sys
+import threading
+import time
+import tkinter as tk
+from collections import deque
+from tkinter import filedialog, ttk
+
+import serial
+from serial.tools import list_ports
+
+VERSION = "1.0.0"
+STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
+LOW, HIGH = 988, 2012  # full stick travel in microseconds
+TRAVEL = HIGH - LOW
+
+MSP_FC_VARIANT, MSP_SET_ARMING_DISABLED = 2, 99
+MSP_RC, MSP_ANALOG, MSP_STATUS_EX = 105, 110, 150
+RX_LOST_FLAGS = 0b110  # Betaflight "FAILSAFE" and "RX_FAILSAFE" arming flags
+FLIGHT_CONTROLLER_VIDS = {0x0483, 0x2E3C, 0x28E9, 0x314B}  # ST, Artery, GD, APM
+
+DEMO = "Demo (no quad needed)"
+
+
+# ---------------------------------------------------------------- the quad
+
+def msp_request(command, payload=b""):
+    body = bytes([len(payload), command]) + payload
+    checksum = 0
+    for byte in body:
+        checksum ^= byte
+    return b"$M<" + body + bytes([checksum])
+
+
+class Quad:
+    """A flight controller on USB, spoken to with MSP v1."""
+
+    def __init__(self, port):
+        self.serial = serial.Serial(port, 115200, timeout=0.3, write_timeout=1)
+
+    def ask(self, command, payload=b""):
+        """Return the reply's payload, or None if there was no valid reply."""
+        self.serial.reset_input_buffer()
+        self.serial.write(msp_request(command, payload))
+        deadline = time.perf_counter() + 0.5
+        while time.perf_counter() < deadline:
+            if self.serial.read(1) != b"$":
+                continue
+            head = self.serial.read(4)
+            if len(head) < 4 or head[:1] != b"M":
+                continue
+            size, replied = head[2], head[3]
+            rest = self.serial.read(size + 1)
+            if len(rest) < size + 1:
+                continue
+            checksum = size ^ replied
+            for byte in rest[:-1]:
+                checksum ^= byte
+            if checksum != rest[-1] or replied != command:
+                continue
+            return rest[:-1] if head[1:2] == b">" else None
+        return None
+
+    def close(self):
+        self.serial.close()
+
+
+class DemoQuad:
+    """Pretends to be a quad whose yaw jumps and whose link drops now and then."""
+
+    def __init__(self):
+        self.start = time.perf_counter()
+
+    def ask(self, command, payload=b""):
+        t = time.perf_counter() - self.start
+        lost = t % 30 > 28.5
+        if command == MSP_FC_VARIANT:
+            return b"BTFL"
+        if command == MSP_SET_ARMING_DISABLED:
+            return b""
+        if command == MSP_ANALOG:
+            return struct.pack("<BHHhH", 0, 0, 0 if lost else 1000, 0, 0)
+        if command == MSP_STATUS_EX:
+            return bytes(16) + struct.pack("<BI", 29, 4 if lost else 0)
+        time.sleep(0.01)
+        if lost:
+            values = [1500, 1500, 1500, 885]
+        else:
+            values = [1500 + 480 * math.sin(t * (0.9 + i / 5) + i) for i in range(4)]
+            if random.random() < 0.01:
+                values[2] += random.choice((-1, 1)) * random.uniform(30, 80)
+        return struct.pack("<8H", *(int(v) for v in values), 1000, 1500, 2000, 1000)
+
+    def close(self):
+        pass
+
+
+def link_is_lost(status):
+    """Read the "no radio signal" flags from an MSP_STATUS_EX reply."""
+    if not status or len(status) < 16:
+        return False
+    flags_at = 16 + (status[15] & 0x0F) + 1
+    if len(status) < flags_at + 4:
+        return False
+    return bool(struct.unpack_from("<I", status, flags_at)[0] & RX_LOST_FLAGS)
+
+
+# ---------------------------------------------------------- finding jumps
+
+class JumpDetector:
+    """Finds readings that leap away and come straight back.
+
+    A hand can't move a stick out and back within 35 ms, so that is noise. A
+    real movement, however fast, carries on past the readings on either side.
+    """
+
+    WINDOW = 0.035
+
+    def __init__(self):
+        self.history = deque(maxlen=200)
+
+    def reset(self):
+        self.history.clear()
+
+    def add(self, when, value, threshold):
+        """Return the size of a jump that has just ended, or 0."""
+        size = 0
+        between = []
+        for then, before in reversed(self.history):
+            if when - then > self.WINDOW:
+                break
+            if between:
+                rose = min(between) - max(before, value)
+                fell = min(before, value) - max(between)
+                if max(rose, fell) >= threshold:
+                    size = max(abs(v - (before + value) / 2) for v in between)
+                    break
+            if abs(before - value) < threshold:
+                break  # still beside the current value, so nothing has leapt away
+            between.append(before)
+        if size:
+            self.history.clear()  # count each jump once
+        self.history.append((when, value))
+        return size
+
+
+# ------------------------------------------------------ joystick for sims
+
+class VJoy:
+    """Virtual joystick 1 of the separately installed vJoy driver."""
+
+    AXES = (0x30, 0x31, 0x33, 0x32, 0x34, 0x35, 0x36, 0x37)
+    # roll X, pitch Y, yaw Rx, throttle Z, then AUX1-4 on Ry, Rz and the sliders
+
+    def __init__(self):
+        folder = os.path.join(os.environ.get("ProgramW6432", r"C:\Program Files"), "vJoy")
+        names = [os.path.join(folder, "x64", "vJoyInterface.dll"),
+                 os.path.join(folder, "vJoyInterface.dll")]
+        path = next((name for name in names if os.path.exists(name)), None)
+        if not path:
+            raise RuntimeError("vJoy isn't installed. See the README for the download.")
+        self.dll = ctypes.CDLL(path)
+        if not self.dll.vJoyEnabled():
+            raise RuntimeError("vJoy is installed but turned off.")
+        if not self.dll.AcquireVJD(1):
+            raise RuntimeError("vJoy device 1 is missing or another program is using it.")
+        self.last = {}
+
+    def send(self, channels):
+        for index, (axis, value) in enumerate(zip(self.AXES, channels)):
+            if self.last.get(index) != value:
+                self.last[index] = value
+                part = min(1.0, max(0.0, (value - LOW) / TRAVEL))
+                self.dll.SetAxis(ctypes.c_long(1 + round(part * 32767)), 1, axis)
+
+    def close(self):
+        self.dll.RelinquishVJD(1)
+
+
+# ------------------------------------------------- reading in the background
+
+class Monitor(threading.Thread):
+    """Polls the quad as fast as it answers and keeps the results."""
+
+    COLUMNS, SECONDS = 400, 10
+
+    def __init__(self, port):
+        super().__init__(daemon=True)
+        self.port = port
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.threshold = TRAVEL * 0.02
+        self.joystick = None
+        self.state, self.message = "connecting", "Connecting…"
+        self.lost, self.rssi, self.rate = False, 0, 0
+        self.arming_blocked = False
+        self.channels = []
+        self.clear()
+
+    def clear(self):
+        with self.lock:
+            self.detectors = [JumpDetector() for _ in STICKS]
+            self.jumps, self.largest = [0] * 4, [0.0] * 4
+            self.seen_low, self.seen_high = [9999] * 4, [0] * 4
+            self.drops = 0
+            self.watched = 0.0
+            self.log = deque(maxlen=2_000_000)
+            # each column: [slot number, link lost, [low, high, jumped] per stick]
+            self.columns = deque(maxlen=self.COLUMNS)
+
+    def run(self):
+        quad = None
+        try:
+            quad = DemoQuad() if self.port == DEMO else Quad(self.port)
+            if quad.ask(MSP_FC_VARIANT) is None and quad.ask(MSP_FC_VARIANT) is None:
+                raise RuntimeError("No flight controller answered on this port. "
+                                   "Close Betaflight Configurator and try again.")
+            # Stops the arm switch from arming the quad while it is on the desk.
+            self.arming_blocked = quad.ask(MSP_SET_ARMING_DISABLED, b"\x01\x00") is not None
+            self.state = "running"
+            self.poll(quad)
+            self.state, self.message = "stopped", "Disconnected"
+        except (serial.SerialException, OSError) as error:
+            busy = "PermissionError" in str(error) or "Access is denied" in str(error)
+            self.state = "error"
+            self.message = ("Another program is using this port. Close Betaflight Configurator."
+                            if busy else "The USB connection was lost or couldn't be opened.")
+        except RuntimeError as error:
+            self.state, self.message = "error", str(error)
+        finally:
+            if quad:
+                try:
+                    if self.arming_blocked:
+                        quad.ask(MSP_SET_ARMING_DISABLED, b"\x00\x00")
+                    quad.close()
+                except (serial.SerialException, OSError):
+                    pass
+            self.set_joystick(None)
+
+    def poll(self, quad):
+        start = previous = time.perf_counter()
+        next_status, recent, misses = 0.0, deque(), 0
+        while not self.stopping.is_set():
+            if time.perf_counter() >= next_status:
+                next_status = time.perf_counter() + 0.2
+                lost = link_is_lost(quad.ask(MSP_STATUS_EX))
+                analog = quad.ask(MSP_ANALOG)
+                if analog and len(analog) >= 5:
+                    self.rssi = struct.unpack_from("<H", analog, 3)[0] * 100 // 1023
+                if lost and not self.lost:
+                    self.drops += 1
+                self.lost = lost
+            reply = quad.ask(MSP_RC)
+            now = time.perf_counter()
+            if not reply or len(reply) < 8:
+                misses += 1
+                if misses >= 5:
+                    raise RuntimeError("The quad stopped answering.")
+                continue
+            misses = 0
+            channels = struct.unpack(f"<{len(reply) // 2}H", reply[:len(reply) // 2 * 2])
+            recent.append(now)
+            while recent[0] < now - 1:
+                recent.popleft()
+            self.rate = len(recent)
+            with self.lock:
+                self.record(now - start, now - previous, channels)
+                if self.joystick:
+                    self.joystick.send(channels)
+            previous = now
+
+    def record(self, when, gap, channels):
+        self.channels = channels
+        slot = int(when * self.COLUMNS / self.SECONDS)
+        if not self.columns or self.columns[-1][0] != slot:
+            self.columns.append([slot, self.lost, [[v, v, False] for v in channels[:4]]])
+        column = self.columns[-1]
+        column[1] = column[1] or self.lost
+        found = []
+        if not self.lost:
+            self.watched += gap
+        for i, value in enumerate(channels[:4]):
+            cell = column[2][i]
+            cell[0], cell[1] = min(cell[0], value), max(cell[1], value)
+            if self.lost:
+                self.detectors[i].reset()
+                found.append(0)
+                continue
+            self.seen_low[i] = min(self.seen_low[i], value)
+            self.seen_high[i] = max(self.seen_high[i], value)
+            size = self.detectors[i].add(when, value, self.threshold)
+            found.append(size)
+            if size:
+                self.jumps[i] += 1
+                self.largest[i] = max(self.largest[i], size)
+                cell[2] = True
+        self.log.append((when, self.lost, self.rssi, channels, tuple(found)))
+
+    def set_joystick(self, joystick):
+        with self.lock:
+            old, self.joystick = self.joystick, joystick
+            if old:
+                old.close()
+
+    def save(self, path):
+        with self.lock:
+            rows = list(self.log)
+        with open(path, "w", newline="", encoding="utf-8") as file:
+            writer = csv.writer(file)
+            aux = max((len(row[3]) for row in rows), default=4) - 4
+            writer.writerow(["seconds", "link_lost", "rssi_percent"]
+                            + [name.lower() for name in STICKS]
+                            + [f"aux{n + 1}" for n in range(aux)]
+                            + [f"{name.lower()}_jump_percent" for name in STICKS])
+            for when, lost, rssi, channels, found in rows:
+                writer.writerow([f"{when:.4f}", int(lost), rssi, *channels]
+                                + [f"{100 * size / TRAVEL:.1f}" if size else "" for size in found])
+        return len(rows)
+
+
+# --------------------------------------------------------------- the window
+
+BG, PANEL, GRID = "#11151c", "#1a202a", "#2b3442"
+TEXT, DIM = "#e8edf4", "#93a0b3"
+LINE, BAD, GOOD, WARN = "#4cc2ff", "#ff5c5c", "#4ddb8b", "#ffb84d"
+FONT = "Segoe UI" if sys.platform == "win32" else "Helvetica"
+
+
+class App:
+    def __init__(self, root):
+        self.root, self.monitor = root, None
+        root.title(f"ELRS USB {VERSION}")
+        root.configure(bg=BG)
+        root.geometry("980x720")
+        root.minsize(760, 560)
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure(".", background=BG, foreground=TEXT, font=(FONT, 10))
+        style.configure("TButton", background=PANEL, bordercolor=GRID, padding=(12, 5))
+        style.map("TButton", background=[("active", GRID)], foreground=[("disabled", DIM)])
+        style.configure("TCheckbutton", background=BG, indicatorcolor=PANEL)
+        style.map("TCheckbutton", background=[("active", BG)],
+                  indicatorcolor=[("selected", LINE)], foreground=[("disabled", DIM)])
+        for kind in ("TCombobox", "TSpinbox"):
+            style.configure(kind, fieldbackground=PANEL, background=PANEL, arrowcolor=TEXT)
+            style.map(kind, fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)])
+        root.option_add("*TCombobox*Listbox.background", PANEL)
+        root.option_add("*TCombobox*Listbox.foreground", TEXT)
+
+        top = ttk.Frame(root, padding=(14, 12, 14, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="Quad").pack(side="left")
+        self.port = ttk.Combobox(top, state="readonly", width=42, postcommand=self.find_ports)
+        self.port.pack(side="left", padx=8)
+        self.connect = ttk.Button(top, text="Connect", command=self.toggle)
+        self.connect.pack(side="left")
+        self.link = ttk.Label(top, foreground=DIM)
+        self.link.pack(side="right")
+
+        self.verdict = tk.Label(root, bg=BG, fg=TEXT, anchor="w", font=(FONT, 15, "bold"), padx=14)
+        self.verdict.pack(fill="x", pady=(6, 0))
+        self.hint = tk.Label(root, bg=BG, fg=DIM, anchor="w", font=(FONT, 10), padx=14)
+        self.hint.pack(fill="x", pady=(0, 6))
+
+        bottom = ttk.Frame(root, padding=(14, 6, 14, 12))
+        bottom.pack(side="bottom", fill="x")
+        ttk.Label(bottom, text="Count jumps over").pack(side="left")
+        self.sensitivity = tk.StringVar(value="2")
+        ttk.Spinbox(bottom, from_=1, to=20, width=4, state="readonly",
+                    textvariable=self.sensitivity).pack(side="left", padx=6)
+        ttk.Label(bottom, text="% of travel").pack(side="left")
+        self.joystick_on = tk.BooleanVar()
+        self.joystick = ttk.Checkbutton(bottom, text="Use as joystick for sims (vJoy)",
+                                        variable=self.joystick_on, command=self.toggle_joystick)
+        self.joystick.pack(side="left", padx=24)
+        self.save = ttk.Button(bottom, text="Save log…", command=self.save_log)
+        self.save.pack(side="right")
+        self.reset = ttk.Button(bottom, text="Reset counts", command=self.clear)
+        self.reset.pack(side="right", padx=8)
+
+        self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True, padx=14)
+
+        self.note, self.note_until = "", 0
+        self.find_ports()
+        self.refresh()
+
+    def find_ports(self):
+        found = sorted(list_ports.comports(), key=lambda p: p.vid not in FLIGHT_CONTROLLER_VIDS)
+        self.ports = {f"{p.device}  {p.description}": p.device for p in found}
+        self.ports[DEMO] = DEMO
+        self.port["values"] = list(self.ports)
+        if self.port.get() not in self.ports:
+            self.port.current(0)
+
+    def running(self):
+        return self.monitor is not None and self.monitor.is_alive()
+
+    def toggle(self):
+        if self.running():
+            self.monitor.stopping.set()
+            return
+        self.find_ports()
+        self.joystick_on.set(False)
+        self.monitor = Monitor(self.ports[self.port.get()])
+        self.monitor.start()
+
+    def toggle_joystick(self):
+        if not self.running():
+            self.joystick_on.set(False)
+            self.say("Connect to the quad first, then turn the joystick on.")
+            return
+        try:
+            self.monitor.set_joystick(VJoy() if self.joystick_on.get() else None)
+            if self.joystick_on.get():
+                self.say("The sticks now drive vJoy. Pick \"vJoy Device\" in your simulator.")
+        except (RuntimeError, OSError) as error:
+            self.joystick_on.set(False)
+            self.say(str(error))
+
+    def clear(self):
+        if self.monitor:
+            self.monitor.clear()
+
+    def save_log(self):
+        if not self.monitor or not self.monitor.log:
+            self.say("There is nothing to save yet.")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile=time.strftime("elrs-usb-%Y%m%d-%H%M%S.csv"))
+        if path:
+            try:
+                self.say(f"Saved {self.monitor.save(path):,} readings.")
+            except OSError as error:
+                self.say(f"Couldn't save the log: {error.strerror}")
+
+    def say(self, text):
+        self.note, self.note_until = text, time.monotonic() + 8
+
+    def refresh(self):
+        monitor = self.monitor
+        self.connect["text"] = "Disconnect" if self.running() else "Connect"
+        if not self.running():
+            self.joystick_on.set(False)
+        verdict, colour = "Plug your quad in and press Connect", TEXT
+        hint = "Take the props off and leave the battery unplugged. Turn your radio on."
+        link, link_colour = "", DIM
+        if monitor:
+            monitor.threshold = TRAVEL * int(self.sensitivity.get()) / 100
+            if monitor.state == "running":
+                verdict, colour, hint = self.judge(monitor)
+                link = (f"NO RADIO LINK · {monitor.rate} readings/s" if monitor.lost else
+                        f"Radio linked · RSSI {monitor.rssi}% · {monitor.rate} readings/s")
+                link_colour = BAD if monitor.lost else GOOD
+            elif monitor.state != "stopped":
+                verdict = monitor.message
+                colour = BAD if monitor.state == "error" else TEXT
+            self.draw(monitor)
+        if time.monotonic() < self.note_until:
+            hint = self.note
+        self.verdict.config(text=verdict, fg=colour)
+        self.hint.config(text=hint)
+        self.link.config(text=link, foreground=link_colour)
+        self.root.after(50, self.refresh)
+
+    @staticmethod
+    def judge(monitor):
+        """Sum the test up in one line."""
+        if 0 < monitor.rate < 300 and monitor.watched > 2:
+            slow = " Short jumps can slip between readings; see \"Catch more jumps\" in the README."
+        else:
+            slow = ""
+        safety = ("Arming is blocked while connected." if monitor.arming_blocked else
+                  "Arming could NOT be blocked: keep the props off and don't touch the arm switch.")
+        dropped = f" The link dropped {monitor.drops}×." if monitor.drops else ""
+        if monitor.lost:
+            return "The quad isn't hearing your radio", BAD, "Turn the radio on and check it is bound. " + safety
+        bad = [i for i in range(4) if monitor.jumps[i]]
+        if bad:
+            worst = max(bad, key=lambda i: monitor.jumps[i])
+            others = f", and {len(bad) - 1} more stick{'s' * (len(bad) > 2)}" if len(bad) > 1 else ""
+            return (f"{STICKS[worst]} jumped {monitor.jumps[worst]}× in {monitor.watched:.0f} s{others}",
+                    BAD, f"Largest {100 * monitor.largest[worst] / TRAVEL:.1f}% of travel.{dropped} {safety}")
+        still = [STICKS[i] for i in range(4)
+                 if monitor.seen_high[i] - monitor.seen_low[i] < TRAVEL * 0.8]
+        if still:
+            return (f"No jumps in {monitor.watched:.0f} s so far", TEXT,
+                    f"Move slowly from end to end: {', '.join(still)}.{dropped} {safety}")
+        return f"No jumps in {monitor.watched:.0f} s, every stick tested", GOOD, (dropped + slow + " " + safety).strip()
+
+    def draw(self, monitor):
+        canvas = self.canvas
+        canvas.delete("all")
+        with monitor.lock:
+            columns = [(slot, lost, [tuple(cell) for cell in cells])
+                       for slot, lost, cells in monitor.columns]
+            now, jumps, largest = monitor.channels[:4], list(monitor.jumps), list(monitor.largest)
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        row, left = height / 4, 150
+        newest = columns[-1][0] if columns else 0
+        step = (width - left) / monitor.COLUMNS
+        for i, name in enumerate(STICKS):
+            top, bottom = i * row + 4, (i + 1) * row - 4
+            canvas.create_rectangle(0, top, width, bottom, fill=PANEL, outline="")
+
+            def y(value):
+                part = min(1.0, max(0.0, (value - LOW) / TRAVEL))
+                return bottom - 8 - part * (bottom - top - 16)
+
+            canvas.create_line(left, y(1500), width, y(1500), fill=GRID)
+            canvas.create_text(14, top + 10, anchor="nw", text=name, fill=TEXT, font=(FONT, 13, "bold"))
+            if now:
+                canvas.create_text(14, top + 34, anchor="nw", fill=DIM, font=(FONT, 11),
+                                   text=f"{now[i]} µs")
+            canvas.create_text(14, top + 56, anchor="nw", font=(FONT, 11), fill=BAD if jumps[i] else DIM,
+                               text=f"{jumps[i]} jumps" + (f"\nmax {100 * largest[i] / TRAVEL:.1f}%"
+                                                           if jumps[i] else ""))
+            line, marks = [], []
+            for slot, lost, cells in columns:
+                x = width - (newest - slot + 1) * step
+                if x < left:
+                    continue
+                if lost:
+                    canvas.create_rectangle(x, top, x + step + 1, bottom, fill="#4a2a2f", outline="")
+                low, high, jumped = cells[i]
+                line += [x, y(low), x, y(high)]
+                if jumped:
+                    marks.append(x)
+            if len(line) >= 4:
+                canvas.create_line(*line, fill=LINE, width=2)
+            for x in marks:
+                for edge, tip in ((top, top + 9), (bottom, bottom - 9)):
+                    canvas.create_polygon(x - 5, edge, x + 5, edge, x, tip, fill=BAD)
+
+    def quit(self):
+        if self.running():
+            self.monitor.stopping.set()
+            self.monitor.join(2)
+        self.root.destroy()
+
+
+def main():
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

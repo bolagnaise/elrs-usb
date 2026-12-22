@@ -1,0 +1,53 @@
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y python3-tk python3-serial
+      - run: /usr/bin/python3 -m unittest -v
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pyinstaller==6.*
+      - run: pyinstaller --onefile --windowed --name ELRS-USB elrs_usb.py
+      - name: Check that the program starts and stays open
+        shell: pwsh
+        run: |
+          $app = Start-Process dist/ELRS-USB.exe -PassThru
+          Start-Sleep 15
+          if ($app.HasExited) { throw "ELRS-USB.exe closed with code $($app.ExitCode)" }
+          $title = (Get-Process ELRS-USB | Where-Object MainWindowTitle).MainWindowTitle
+          "Window: $title"
+          if ($title -notlike "ELRS USB*") { throw "The main window did not open" }
+          Get-Process ELRS-USB | Stop-Process
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ELRS-USB
+          path: dist/ELRS-USB.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ELRS-USB
+      - run: gh release create "$GITHUB_REF_NAME" ELRS-USB.exe --repo "$GITHUB_REPOSITORY" --title "ELRS USB $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
