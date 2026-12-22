@@ -24,7 +24,7 @@ try:
 except ImportError:
     hid = None  # everything works without it except naming the radio
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
 TRAVEL = HIGH - LOW
@@ -33,6 +33,7 @@ CENTRE = 1500
 MSP_FC_VARIANT, MSP_SET_ARMING_DISABLED = 2, 99
 MSP_RC, MSP_ANALOG, MSP_STATUS_EX = 105, 110, 150
 RX_LOST_FLAGS = 0b110  # Betaflight "FAILSAFE" and "RX_FAILSAFE" arming flags
+MENU_FLAG = 1 << 14  # the on-screen menu is open, and the sticks are working it
 MSP_BLOCK_FLAG = 1 << 16  # set by MSP_SET_ARMING_DISABLED, forgotten when the quad restarts
 FLIGHT_CONTROLLER_VIDS = {0x0483, 0x2E3C, 0x28E9, 0x314B}  # ST, Artery, GD, APM
 
@@ -326,6 +327,7 @@ class Monitor(threading.Thread):
         self.joystick = None
         self.state, self.message = "connecting", "Connecting…"
         self.lost, self.rssi, self.rate = False, 0, 0
+        self.menu, self.menu_seen = False, -math.inf
         self.arming_blocked = False
         self.channels = []
         self.clear()
@@ -336,6 +338,7 @@ class Monitor(threading.Thread):
             self.jumps, self.largest = [0] * 4, [0.0] * 4
             self.seen_low, self.seen_high = [9999] * 4, [0] * 4
             self.drops = self.usb_drops = self.restarts = 0
+            self.menus = self.menu_restarts = 0
             self.watched = 0.0
             self.log = deque(maxlen=2_000_000)
             # each column: [slot number, "", "link" or "usb" if lost, [low, high, jumped] per stick]
@@ -402,7 +405,7 @@ class Monitor(threading.Thread):
     def reconnect(self, quad):
         """Wait for the quad to come back on USB. Returns None if told to stop."""
         lost_at = time.perf_counter()
-        self.state, self.rate = "usb_lost", 0
+        self.state, self.rate, self.menu = "usb_lost", 0, False
         self.usb_drops += 1
         with self.lock:
             if self.joystick:
@@ -426,6 +429,7 @@ class Monitor(threading.Thread):
                     continue
                 self.port = port
                 self.restarts += restarted
+                self.menu_restarts += restarted and lost_at - self.menu_seen < 5
                 with self.lock:
                     self.mark_usb_gap(lost_at, restarted)
                 return quad
@@ -437,10 +441,13 @@ class Monitor(threading.Thread):
         first, last = (int((t - self.start_time) * self.COLUMNS / self.SECONDS) for t in (lost_at, now))
         for slot in range(max(first + 1, last - self.COLUMNS), last + 1):
             self.columns.append([slot, "usb", None])
-        self.log.append((now - self.start_time, "usb_back_quad_restarted" if restarted else "usb_back",
-                         self.lost, self.rssi, (), (0,) * len(STICKS)))
+        self.log_event("usb_back_quad_restarted" if restarted else "usb_back")
         for detector in self.detectors:
             detector.reset()
+
+    def log_event(self, name):
+        self.log.append((time.perf_counter() - self.start_time, name,
+                         self.lost, self.rssi, (), (0,) * len(STICKS)))
 
     def poll(self, quad):
         start, previous = self.start_time, time.perf_counter()
@@ -448,7 +455,15 @@ class Monitor(threading.Thread):
         while not self.stopping.is_set():
             if not misses and time.perf_counter() >= next_status:
                 next_status = time.perf_counter() + 0.2
-                lost = bool((arming_flags(quad.ask(MSP_STATUS_EX)) or 0) & RX_LOST_FLAGS)
+                flags = arming_flags(quad.ask(MSP_STATUS_EX)) or 0
+                lost, menu = bool(flags & RX_LOST_FLAGS), bool(flags & MENU_FLAG)
+                if menu:
+                    self.menu_seen = time.perf_counter()
+                if menu != self.menu:
+                    self.menus += menu
+                    with self.lock:
+                        self.log_event("menu_opened" if menu else "menu_closed")
+                self.menu = menu
                 analog = quad.ask(MSP_ANALOG)
                 if analog and len(analog) >= 5:
                     self.rssi = struct.unpack_from("<H", analog, 3)[0] * 100 // 1023
@@ -627,7 +642,8 @@ class App:
         try:
             self.monitor.set_joystick(VJoy() if self.joystick_on.get() else None)
             if self.joystick_on.get():
-                self.say("The sticks now drive vJoy. Pick \"vJoy Device\" in your simulator.")
+                self.say("Pick \"vJoy Device\" in your sim. First turn off Betaflight's stick commands, "
+                         "or flying can change the quad's settings: see the README.")
         except (RuntimeError, OSError) as error:
             self.joystick_on.set(False)
             self.say(str(error))
@@ -677,7 +693,8 @@ class App:
         if not self.running():
             self.joystick_on.set(False)
         verdict, colour = "Plug your quad in and press Connect", TEXT
-        hint = "Take the props off and leave the battery unplugged. Turn your radio on."
+        hint = ("Take the props off and leave the battery unplugged. Turn your radio on. "
+                "Test one stick at a time: some combinations are Betaflight commands.")
         link, link_colour = "", DIM
         if monitor:
             monitor.threshold = TRAVEL * int(self.sensitivity.get()) / 100
@@ -706,7 +723,8 @@ class App:
     def usb_summary(monitor):
         if not monitor.usb_drops:
             return ""
-        restarts = (f"; the quad restarted {monitor.restarts}×" if monitor.restarts else
+        from_menu = f" ({monitor.menu_restarts}× just after its menu was open)" if monitor.menu_restarts else ""
+        restarts = (f"; the quad restarted {monitor.restarts}×{from_menu}" if monitor.restarts else
                     "" if monitor.state == "usb_lost" else "; the quad itself kept running")
         return f"USB dropped {monitor.usb_drops}×{restarts}."
 
@@ -724,6 +742,12 @@ class App:
             dropped += " " + App.usb_summary(monitor)
         if monitor.lost:
             return "The quad isn't hearing your radio", BAD, "Turn the radio on and check it is bound. " + safety
+        if monitor.menu:
+            return ("Betaflight's menu is open: your sticks can change the quad's settings", WARN,
+                    "Stop moving the sticks and unplug the quad to leave without saving. "
+                    "See \"Stick commands\" in the README.")
+        if monitor.menus:
+            dropped += f" Betaflight's menu opened {monitor.menus}×: check the quad's settings before flying."
         bad = [i for i in range(4) if monitor.jumps[i]]
         if bad:
             worst = max(bad, key=lambda i: monitor.jumps[i])
