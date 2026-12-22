@@ -9,21 +9,17 @@ permissions:
   contents: write
 
 jobs:
-  # Raising VERSION in elrs_usb.py publishes a new release.
+  # Raising VERSION in elrs_usb.py publishes a new release. A download it lacks is added by the next push.
   version:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
-      new: ${{ steps.version.outputs.new }}
     steps:
       - uses: actions/checkout@v4
       - id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           tag="v$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' elrs_usb.py)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if gh release view "$tag" >/dev/null 2>&1; then echo "new=false"; else echo "new=true"; fi >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
@@ -117,7 +113,7 @@ jobs:
 
       # Each system publishes as soon as it passes, so a long queue for one doesn't hold up the rest.
       - name: Publish
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.version.outputs.new == 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -126,6 +122,9 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 ||
             gh release create "$TAG" --target "$GITHUB_SHA" --title "ELRS USB $TAG" --generate-notes ||
             gh release view "$TAG" >/dev/null  # another system may have just created it
+          if gh release view "$TAG" --json assets -q '.assets[].name' | grep -qxF "${{ matrix.file }}"; then
+            echo "$TAG already has ${{ matrix.file }}"; exit
+          fi
           files=("${{ matrix.file }}")
           if [ "$RUNNER_OS" = Windows ]; then files+=(ELRS-USB-Windows-Setup.exe); fi
           gh release upload "$TAG" "${files[@]}" --clobber
