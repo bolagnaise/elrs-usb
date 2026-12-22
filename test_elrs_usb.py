@@ -7,7 +7,7 @@ import time
 import unittest
 
 import elrs_usb
-from elrs_usb import JumpDetector, Monitor, Radio, link_is_lost, same_radio
+from elrs_usb import JumpDetector, Monitor, Radio, arming_flags, same_radio
 
 THRESHOLD = elrs_usb.TRAVEL * 0.02
 
@@ -107,6 +107,7 @@ class FakeQuad(threading.Thread):
         tty.setraw(slave)
         self.port = os.ttyname(slave)
         self.arming, self.reads, self.lost = [], 0, False
+        self.blocked, self.silent = False, False
 
     def run(self):
         while True:
@@ -118,6 +119,8 @@ class FakeQuad(threading.Thread):
                     rest += os.read(self.master, size + 1 - len(rest))
             except (OSError, IndexError):
                 return
+            if self.silent:
+                continue
             reply = self.answer(command, rest[:-1])
             frame = bytes([len(reply), command]) + reply
             checksum = 0
@@ -130,12 +133,14 @@ class FakeQuad(threading.Thread):
             return b"BTFL"
         if command == elrs_usb.MSP_SET_ARMING_DISABLED:
             self.arming.append(payload[0])
+            self.blocked = bool(payload[0])
             return b""
         if command == elrs_usb.MSP_ANALOG:
             return struct.pack("<BHHhH", 0, 0, 1023, 0, 0)
         if command == elrs_usb.MSP_STATUS_EX:
             # 13 fixed bytes, 2 profile bytes, 2 extra flight-mode bytes, then arming flags
-            return bytes(15) + b"\x02\xff\xff" + struct.pack("<BI", 29, 4 if self.lost else 1) + bytes(6)
+            return bytes(15) + b"\x02\xff\xff" + struct.pack(
+                "<BI", 29, (4 if self.lost else 1) | self.blocked << 16) + bytes(6)
         time.sleep(0.005)
         self.reads += 1
         yaw = 1560 if self.reads % 50 == 0 else 1500
@@ -164,9 +169,43 @@ class EndToEnd(unittest.TestCase):
         monitor.join(2)
         self.assertEqual(quad.arming, [1, 0])
 
-    def test_short_status_reply_is_not_a_lost_link(self):
-        self.assertFalse(link_is_lost(b""))
-        self.assertFalse(link_is_lost(bytes(16)))
+    def drop_usb(self, restart):
+        quad = FakeQuad()
+        quad.start()
+        monitor = Monitor(quad.port)
+        monitor.start()
+        time.sleep(0.5)
+        quad.silent = True
+        time.sleep(3)
+        self.assertEqual(monitor.state, "usb_lost")
+        if restart:
+            quad.blocked = False
+        quad.silent = False
+        time.sleep(2)
+        self.assertEqual(monitor.state, "running")
+        self.assertEqual((monitor.usb_drops, monitor.drops), (1, 0))
+        self.assertTrue(quad.blocked)
+        monitor.stopping.set()
+        monitor.join(2)
+        self.assertFalse(quad.blocked)
+        return monitor
+
+    def test_usb_dropout_is_not_a_lost_link(self):
+        monitor = self.drop_usb(restart=False)
+        self.assertEqual(monitor.restarts, 0)
+        self.assertEqual([row[1] for row in monitor.log if row[1]], ["usb_back"])
+
+    def test_restart_is_recognised(self):
+        monitor = self.drop_usb(restart=True)
+        self.assertEqual(monitor.restarts, 1)
+        path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "elrs-usb-restart.csv")
+        monitor.save(path)
+        with open(path, encoding="utf-8") as file:
+            self.assertIn("usb_back_quad_restarted", file.read())
+
+    def test_short_status_reply_has_no_flags(self):
+        self.assertIsNone(arming_flags(b""))
+        self.assertIsNone(arming_flags(bytes(16)))
 
 
 if __name__ == "__main__":

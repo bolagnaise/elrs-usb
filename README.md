@@ -22,6 +22,11 @@ The line at the top sums up the result. **Save log…** writes every reading to 
 
 A false jump is a reading that leaps away and comes back within 35 ms, which is faster than a hand can move. The swinging you get when a stick springs back to centre is left out, so for about a second after you let go, small jumps near centre aren't counted. Slow, steady movement gives the best test. If you see jumps here, try the radio alone as a USB joystick too. Jumps in both places point to the radio's gimbal or wiring; jumps only here point to the radio link or receiver.
 
+### If something drops out
+
+- **Red band, "The quad isn't hearing your radio":** the ExpressLRS link was lost. The USB connection is fine.
+- **Amber band, "USB dropped out":** the computer lost the quad. ELRS USB reconnects by itself, then tells you whether the quad kept running (suspect the cable, socket or USB port) or restarted (suspect its power). When a quad restarts, a receiver powered by it loses the radio link too.
+
 ### Which radio is it?
 
 Plug an EdgeTX or OpenTX radio into USB as well, choose **USB Joystick** on it, and ELRS USB shows its name. Move a stick and it also tells you whether that is the radio your quad is hearing. ExpressLRS doesn't send the radio's model over the air, so it can't be named from the quad alone.

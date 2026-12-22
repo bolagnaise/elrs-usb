@@ -24,7 +24,7 @@ try:
 except ImportError:
     hid = None  # everything works without it except naming the radio
 
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
 TRAVEL = HIGH - LOW
@@ -33,6 +33,7 @@ CENTRE = 1500
 MSP_FC_VARIANT, MSP_SET_ARMING_DISABLED = 2, 99
 MSP_RC, MSP_ANALOG, MSP_STATUS_EX = 105, 110, 150
 RX_LOST_FLAGS = 0b110  # Betaflight "FAILSAFE" and "RX_FAILSAFE" arming flags
+MSP_BLOCK_FLAG = 1 << 16  # set by MSP_SET_ARMING_DISABLED, forgotten when the quad restarts
 FLIGHT_CONTROLLER_VIDS = {0x0483, 0x2E3C, 0x28E9, 0x314B}  # ST, Artery, GD, APM
 
 DEMO = "Demo (no quad needed)"
@@ -111,14 +112,14 @@ class DemoQuad:
         pass
 
 
-def link_is_lost(status):
-    """Read the "no radio signal" flags from an MSP_STATUS_EX reply."""
+def arming_flags(status):
+    """Betaflight's reasons for not arming, from an MSP_STATUS_EX reply, or None."""
     if not status or len(status) < 16:
-        return False
+        return None
     flags_at = 16 + (status[15] & 0x0F) + 1
     if len(status) < flags_at + 4:
-        return False
-    return bool(struct.unpack_from("<I", status, flags_at)[0] & RX_LOST_FLAGS)
+        return None
+    return struct.unpack_from("<I", status, flags_at)[0]
 
 
 # ---------------------------------------------------------- finding jumps
@@ -304,6 +305,10 @@ class VJoy:
 
 # ------------------------------------------------- reading in the background
 
+class UsbLost(Exception):
+    """The quad was connected, then went away."""
+
+
 class Monitor(threading.Thread):
     """Polls the quad as fast as it answers and keeps the results."""
 
@@ -312,6 +317,9 @@ class Monitor(threading.Thread):
     def __init__(self, port):
         super().__init__(daemon=True)
         self.port = port
+        self.identity = next(((p.vid, p.pid, p.serial_number) for p in list_ports.comports()
+                              if p.device == port), None)
+        self.start_time = 0.0
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         self.threshold = TRAVEL * 0.02
@@ -327,29 +335,33 @@ class Monitor(threading.Thread):
             self.detectors = [JumpDetector() for _ in STICKS]
             self.jumps, self.largest = [0] * 4, [0.0] * 4
             self.seen_low, self.seen_high = [9999] * 4, [0] * 4
-            self.drops = 0
+            self.drops = self.usb_drops = self.restarts = 0
             self.watched = 0.0
             self.log = deque(maxlen=2_000_000)
-            # each column: [slot number, link lost, [low, high, jumped] per stick]
+            # each column: [slot number, "", "link" or "usb" if lost, [low, high, jumped] per stick]
             self.columns = deque(maxlen=self.COLUMNS)
 
     def run(self):
+        self.start_time = time.perf_counter()
         quad = None
         try:
-            quad = DemoQuad() if self.port == DEMO else Quad(self.port)
-            if quad.ask(MSP_FC_VARIANT) is None and quad.ask(MSP_FC_VARIANT) is None:
-                raise RuntimeError("No flight controller answered on this port. "
-                                   "Close Betaflight Configurator and try again.")
-            # Stops the arm switch from arming the quad while it is on the desk.
-            self.arming_blocked = quad.ask(MSP_SET_ARMING_DISABLED, b"\x01\x00") is not None
-            self.state = "running"
-            self.poll(quad)
+            quad = self.open(self.port)
+            self.block_arming(quad)
+            while True:
+                self.state = "running"
+                try:
+                    self.poll(quad)
+                    break
+                except (serial.SerialException, OSError, UsbLost):
+                    quad = self.reconnect(quad)
+                    if not quad:
+                        break
             self.state, self.message = "stopped", "Disconnected"
         except (serial.SerialException, OSError) as error:
             busy = "PermissionError" in str(error) or "Access is denied" in str(error)
             self.state = "error"
             self.message = ("Another program is using this port. Close Betaflight Configurator."
-                            if busy else "The USB connection was lost or couldn't be opened.")
+                            if busy else "The USB port couldn't be opened.")
         except RuntimeError as error:
             self.state, self.message = "error", str(error)
         finally:
@@ -357,18 +369,86 @@ class Monitor(threading.Thread):
                 try:
                     if self.arming_blocked:
                         quad.ask(MSP_SET_ARMING_DISABLED, b"\x00\x00")
-                    quad.close()
                 except (serial.SerialException, OSError):
                     pass
+                self.close_quietly(quad)
             self.set_joystick(None)
 
+    @staticmethod
+    def open(port):
+        if port == DEMO:
+            return DemoQuad()
+        quad = Quad(port)
+        try:
+            if quad.ask(MSP_FC_VARIANT) is None and quad.ask(MSP_FC_VARIANT) is None:
+                raise RuntimeError("No flight controller answered on this port. "
+                                   "Close Betaflight Configurator and try again.")
+        except BaseException:
+            Monitor.close_quietly(quad)
+            raise
+        return quad
+
+    @staticmethod
+    def close_quietly(quad):
+        try:
+            quad.close()
+        except (serial.SerialException, OSError):
+            pass
+
+    def block_arming(self, quad):
+        """Stop the arm switch from arming the quad while it is on the desk."""
+        self.arming_blocked = quad.ask(MSP_SET_ARMING_DISABLED, b"\x01\x00") is not None
+
+    def reconnect(self, quad):
+        """Wait for the quad to come back on USB. Returns None if told to stop."""
+        lost_at = time.perf_counter()
+        self.state, self.rate = "usb_lost", 0
+        self.usb_drops += 1
+        with self.lock:
+            if self.joystick:
+                self.joystick.send((CENTRE, CENTRE, CENTRE, LOW))  # don't leave a sim turning
+        self.close_quietly(quad)
+        while not self.stopping.wait(0.25):
+            ports = [self.port] + [p.device for p in list_ports.comports()  # it may be renumbered
+                                   if self.identity and p.device != self.port
+                                   and (p.vid, p.pid, p.serial_number) == self.identity]
+            for port in ports:
+                quad = None
+                try:
+                    quad = self.open(port)
+                    flags = arming_flags(quad.ask(MSP_STATUS_EX))
+                    # The arming block lives in the quad's memory, so if it is gone the quad restarted.
+                    restarted = self.arming_blocked and flags is not None and not flags & MSP_BLOCK_FLAG
+                    self.block_arming(quad)
+                except (serial.SerialException, OSError, RuntimeError):
+                    if quad:
+                        self.close_quietly(quad)
+                    continue
+                self.port = port
+                self.restarts += restarted
+                with self.lock:
+                    self.mark_usb_gap(lost_at, restarted)
+                return quad
+        return None
+
+    def mark_usb_gap(self, lost_at, restarted):
+        """Show the time without USB on the graph and in the log."""
+        now = time.perf_counter()
+        first, last = (int((t - self.start_time) * self.COLUMNS / self.SECONDS) for t in (lost_at, now))
+        for slot in range(max(first + 1, last - self.COLUMNS), last + 1):
+            self.columns.append([slot, "usb", None])
+        self.log.append((now - self.start_time, "usb_back_quad_restarted" if restarted else "usb_back",
+                         self.lost, self.rssi, (), (0,) * len(STICKS)))
+        for detector in self.detectors:
+            detector.reset()
+
     def poll(self, quad):
-        start = previous = time.perf_counter()
+        start, previous = self.start_time, time.perf_counter()
         next_status, recent, misses = 0.0, deque(), 0
         while not self.stopping.is_set():
-            if time.perf_counter() >= next_status:
+            if not misses and time.perf_counter() >= next_status:
                 next_status = time.perf_counter() + 0.2
-                lost = link_is_lost(quad.ask(MSP_STATUS_EX))
+                lost = bool((arming_flags(quad.ask(MSP_STATUS_EX)) or 0) & RX_LOST_FLAGS)
                 analog = quad.ask(MSP_ANALOG)
                 if analog and len(analog) >= 5:
                     self.rssi = struct.unpack_from("<H", analog, 3)[0] * 100 // 1023
@@ -379,8 +459,8 @@ class Monitor(threading.Thread):
             now = time.perf_counter()
             if not reply or len(reply) < 8:
                 misses += 1
-                if misses >= 5:
-                    raise RuntimeError("The quad stopped answering.")
+                if misses >= 2:
+                    raise UsbLost
                 continue
             misses = 0
             channels = struct.unpack(f"<{len(reply) // 2}H", reply[:len(reply) // 2 * 2])
@@ -398,9 +478,11 @@ class Monitor(threading.Thread):
         self.channels = channels
         slot = int(when * self.COLUMNS / self.SECONDS)
         if not self.columns or self.columns[-1][0] != slot:
-            self.columns.append([slot, self.lost, [[v, v, False] for v in channels[:4]]])
+            self.columns.append([slot, "", [[v, v, False] for v in channels[:4]]])
         column = self.columns[-1]
-        column[1] = column[1] or self.lost
+        if column[2] is None:
+            column[2] = [[v, v, False] for v in channels[:4]]
+        column[1] = "link" if self.lost else column[1]
         found = []
         if not self.lost:
             self.watched += gap
@@ -419,7 +501,7 @@ class Monitor(threading.Thread):
                 self.jumps[i] += 1
                 self.largest[i] = max(self.largest[i], size)
                 cell[2] = True
-        self.log.append((when, self.lost, self.rssi, channels, tuple(found)))
+        self.log.append((when, "", self.lost, self.rssi, channels, tuple(found)))
 
     def set_joystick(self, joystick):
         with self.lock:
@@ -432,13 +514,14 @@ class Monitor(threading.Thread):
             rows = list(self.log)
         with open(path, "w", newline="", encoding="utf-8") as file:
             writer = csv.writer(file)
-            aux = max((len(row[3]) for row in rows), default=4) - 4
-            writer.writerow(["seconds", "link_lost", "rssi_percent"]
+            aux = max((len(row[4]) for row in rows), default=4) - 4
+            writer.writerow(["seconds", "event", "link_lost", "rssi_percent"]
                             + [name.lower() for name in STICKS]
                             + [f"aux{n + 1}" for n in range(aux)]
                             + [f"{name.lower()}_jump_percent" for name in STICKS])
-            for when, lost, rssi, channels, found in rows:
-                writer.writerow([f"{when:.4f}", int(lost), rssi, *channels]
+            for when, event, lost, rssi, channels, found in rows:
+                values = [*channels, *[""] * (4 + aux - len(channels))]
+                writer.writerow([f"{when:.4f}", event, int(lost), rssi, *values]
                                 + [f"{100 * size / TRAVEL:.1f}" if size else "" for size in found])
         return len(rows)
 
@@ -603,6 +686,10 @@ class App:
                 link = (f"NO RADIO LINK · {monitor.rate} readings/s" if monitor.lost else
                         f"Radio linked · RSSI {monitor.rssi}% · {monitor.rate} readings/s")
                 link_colour = BAD if monitor.lost else GOOD
+            elif monitor.state == "usb_lost":
+                verdict, colour = "USB dropped out. Waiting for the quad to come back…", WARN
+                hint = "This is the USB connection, not the radio link. " + self.usb_summary(monitor)
+                link, link_colour = "NO USB", WARN
             elif monitor.state != "stopped":
                 verdict = monitor.message
                 colour = BAD if monitor.state == "error" else TEXT
@@ -616,6 +703,14 @@ class App:
         self.root.after(50, self.refresh)
 
     @staticmethod
+    def usb_summary(monitor):
+        if not monitor.usb_drops:
+            return ""
+        restarts = (f"; the quad restarted {monitor.restarts}×" if monitor.restarts else
+                    "" if monitor.state == "usb_lost" else "; the quad itself kept running")
+        return f"USB dropped {monitor.usb_drops}×{restarts}."
+
+    @staticmethod
     def judge(monitor):
         """Sum the test up in one line."""
         if 0 < monitor.rate < 300 and monitor.watched > 2:
@@ -624,7 +719,9 @@ class App:
             slow = ""
         safety = ("Arming is blocked while connected." if monitor.arming_blocked else
                   "Arming could NOT be blocked: keep the props off and don't touch the arm switch.")
-        dropped = f" The link dropped {monitor.drops}×." if monitor.drops else ""
+        dropped = f" The radio link dropped {monitor.drops}×." if monitor.drops else ""
+        if monitor.usb_drops:
+            dropped += " " + App.usb_summary(monitor)
         if monitor.lost:
             return "The quad isn't hearing your radio", BAD, "Turn the radio on and check it is bound. " + safety
         bad = [i for i in range(4) if monitor.jumps[i]]
@@ -644,7 +741,7 @@ class App:
         canvas = self.canvas
         canvas.delete("all")
         with monitor.lock:
-            columns = [(slot, lost, [tuple(cell) for cell in cells])
+            columns = [(slot, lost, cells and [tuple(cell) for cell in cells])
                        for slot, lost, cells in monitor.columns]
             now, jumps, largest = monitor.channels[:4], list(monitor.jumps), list(monitor.largest)
         width, height = canvas.winfo_width(), canvas.winfo_height()
@@ -667,18 +764,22 @@ class App:
             canvas.create_text(14, top + 56, anchor="nw", font=(FONT, 11), fill=BAD if jumps[i] else DIM,
                                text=f"{jumps[i]} jumps" + (f"\nmax {100 * largest[i] / TRAVEL:.1f}%"
                                                            if jumps[i] else ""))
-            line, marks = [], []
+            lines, marks = [[]], []
             for slot, lost, cells in columns:
                 x = width - (newest - slot + 1) * step
                 if x < left:
                     continue
                 if lost:
-                    canvas.create_rectangle(x, top, x + step + 1, bottom, fill="#4a2a2f", outline="")
+                    canvas.create_rectangle(x, top, x + step + 1, bottom, outline="",
+                                            fill="#4a3a1c" if lost == "usb" else "#4a2a2f")
+                if not cells:
+                    lines.append([])
+                    continue
                 low, high, jumped = cells[i]
-                line += [x, y(low), x, y(high)]
+                lines[-1] += [x, y(low), x, y(high)]
                 if jumped:
                     marks.append(x)
-            if len(line) >= 4:
+            for line in filter(None, lines):
                 canvas.create_line(*line, fill=LINE, width=2)
             for x in marks:
                 for edge, tip in ((top, top + 9), (bottom, bottom - 9)):
