@@ -1,12 +1,15 @@
 """Drives the real vJoy driver and reads it back the way a game would. Run on Windows."""
 import ctypes
 import sys
+import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
 
+import hid
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from elrs_usb import CENTRE, HIGH, LOW, VJoy  # noqa: E402
+from elrs_usb import CENTRE, HIGH, LOW, SmoothFeed, VJoy  # noqa: E402
 
 
 class JoyInfo(ctypes.Structure):
@@ -32,7 +35,7 @@ read()  # Windows only starts listening to a joystick when something first asks 
 for roll, pitch, throttle in ((LOW, HIGH, LOW), (CENTRE, CENTRE, CENTRE), (HIGH, LOW, HIGH)):
     deadline = time.monotonic() + 5
     while True:
-        joystick.last.clear()  # send it again even though it hasn't changed
+        joystick.last = None  # send it again even though it hasn't changed
         joystick.send((roll, pitch, CENTRE, throttle))
         time.sleep(0.1)
         seen = read()
@@ -41,4 +44,38 @@ for roll, pitch, throttle in ((LOW, HIGH, LOW), (CENTRE, CENTRE, CENTRE), (HIGH,
     print(f"sent {roll, pitch, throttle}, a game sees {seen.x, seen.y, seen.z}")
     if not matches((roll, pitch, throttle), seen):
         sys.exit("The joystick doesn't match what was sent")
-joystick.close()
+
+
+# A 500 Hz radio link, handed over in bunches every 5 ms. Count what reaches a game's side of the driver.
+class Listener(threading.Thread):
+    def run(self):
+        self.reports, self.done = [], False
+        device = hid.device()
+        device.open_path(next(found["path"] for found in hid.enumerate(0x1234, 0xBEAD)))
+        while not self.done:
+            report = device.read(128, 100)
+            if report:
+                self.reports.append((time.perf_counter(), bytes(report)))
+        device.close()
+
+
+listener, feed = Listener(), SmoothFeed(joystick)
+listener.start()
+time.sleep(0.5)
+start, packet = time.perf_counter(), 0
+while time.perf_counter() < start + 4:
+    time.sleep(0.004)
+    new = int((time.perf_counter() - start) * 500)
+    if new > packet:
+        feed.feed([(1200 + n % 600,) * 4 for n in range(packet + 1, new + 1)])
+        packet = new
+listener.done = True
+listener.join()
+moves = [when for (_, before), (when, now) in zip(listener.reports, listener.reports[1:]) if now != before]
+waits = sorted(after - before for before, after in zip(moves, moves[1:]))
+rate = len(moves) / (moves[-1] - moves[0])
+print(f"{packet / 4:.0f} packets a second in, {rate:.0f} updates a second out, "
+      f"typically {waits[len(waits) // 2] * 1000:.1f} ms apart, 95% within {waits[len(waits) * 19 // 20] * 1000:.1f} ms")
+if rate < 400:
+    sys.exit("The joystick is too slow")
+feed.close()

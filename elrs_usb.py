@@ -3,6 +3,7 @@
 Plug a Betaflight quad into USB, turn the radio on, and this shows every stick
 live, counts false jumps, and can pass the sticks to a simulator through vJoy.
 """
+import array
 import csv
 import ctypes
 import errno
@@ -29,12 +30,13 @@ try:
 except ImportError:
     hid = None  # everything works without it except naming the radio
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
 STICKS = ("Roll", "Pitch", "Yaw", "Throttle")  # the order Betaflight reports
 LOW, HIGH = 988, 2012  # full stick travel in microseconds
 TRAVEL = HIGH - LOW
 CENTRE = 1500
+NO_JUMPS = (0,) * len(STICKS)
 FASTER = 1000  # how often to have Betaflight look at USB; it starts out at 100
 
 MSP_FC_VARIANT, MSP_SET_ARMING_DISABLED = 2, 99
@@ -64,9 +66,11 @@ class Quad:
     def __init__(self, port):
         self.serial = serial.Serial(port, 115200, timeout=0.3, write_timeout=1,
                                     exclusive=None if WINDOWS else True)
+        self.partial = b""
 
     def ask(self, command, payload=b""):
         """Return the reply's payload, or None if there was no valid reply."""
+        self.partial = b""
         self.serial.reset_input_buffer()
         self.serial.write(msp_request(command, payload))
         deadline = time.perf_counter() + 0.5
@@ -87,6 +91,37 @@ class Quad:
                 continue
             return rest[:-1] if head[1:2] == b">" else None
         return None
+
+    def send(self, commands):
+        """Ask for several things without waiting. The answers come from receive()."""
+        self.serial.write(b"".join(msp_request(command) for command in commands))
+
+    def receive(self):
+        """Wait for answers, then return all that have arrived as (command, payload) pairs."""
+        data = self.serial.read(1)
+        if data:
+            time.sleep(0.001)  # the quad sends answers in bunches, so let the whole bunch arrive
+            data += self.serial.read(self.serial.in_waiting)
+        self.partial += data
+        answers = []
+        while True:
+            start = self.partial.find(b"$M")
+            if start < 0:
+                self.partial = self.partial[-1:]
+                return answers
+            self.partial = self.partial[start:]
+            if len(self.partial) < 6 or len(self.partial) < self.partial[3] + 6:
+                return answers
+            size, command = self.partial[3], self.partial[4]
+            frame = self.partial[:size + 6]
+            checksum = 0
+            for byte in frame[3:-1]:
+                checksum ^= byte
+            if checksum != frame[-1]:
+                self.partial = self.partial[2:]
+                continue
+            self.partial = self.partial[size + 6:]
+            answers.append((command, frame[5:-1] if frame[2:3] == b">" else None))
 
     def command_line(self, text, until):
         """Type into Betaflight's command line and return its answer up to one of the endings."""
@@ -121,7 +156,14 @@ class DemoQuad:
     """Pretends to be a quad whose yaw jumps and whose link drops now and then."""
 
     def __init__(self):
-        self.start = time.perf_counter()
+        self.start, self.asked = time.perf_counter(), deque()
+
+    def send(self, commands):
+        self.asked.extend(commands)
+
+    def receive(self):
+        command = self.asked.popleft()
+        return [(command, self.ask(command))]
 
     def ask(self, command, payload=b""):
         t = time.perf_counter() - self.start
@@ -327,8 +369,10 @@ class VJoyMissing(RuntimeError):
 class VJoy:
     """Virtual joystick 1 of the separately installed vJoy driver."""
 
-    AXES = (0x30, 0x31, 0x33, 0x32, 0x34, 0x35, 0x36, 0x37)
-    # roll X, pitch Y, yaw Rx, throttle Z, then AUX1-4 on Ry, Rz and the sliders
+    # Where each channel goes in vJoy's JOYSTICK_POSITION, counted in 32-bit numbers:
+    # roll X, pitch Y, yaw Rx, throttle Z, then AUX1-4 on Ry, Rz and the sliders.
+    AXES = (4, 5, 7, 6, 8, 9, 10, 11)
+    HATS = (20, 21, 22, 23)
 
     def __init__(self):
         folder = os.path.join(os.environ.get("ProgramW6432", r"C:\Program Files"), "vJoy")
@@ -342,19 +386,62 @@ class VJoy:
             raise RuntimeError("vJoy is turned off.")
         if not self.dll.AcquireVJD(1):
             raise RuntimeError("another program is using vJoy.")
-        self.last, self.repeat_at = {}, 0.0
+        self.position = (ctypes.c_int32 * 64)(1)  # starts with the device number; the rest is spare
+        for hat in self.HATS:
+            self.position[hat] = -1  # not pressed
+        for axis in self.AXES:
+            self.position[axis] = 16384
+        self.last, self.repeat_at = None, 0.0
 
     def send(self, channels):
-        if time.monotonic() >= self.repeat_at:  # so a game opened later sees where the sticks are
-            self.last, self.repeat_at = {}, time.monotonic() + 0.5
-        for index, (axis, value) in enumerate(zip(self.AXES, channels)):
-            if self.last.get(index) != value:
-                self.last[index] = value
-                part = min(1.0, max(0.0, (value - LOW) / TRAVEL))
-                self.dll.SetAxis(ctypes.c_long(1 + round(part * 32767)), 1, axis)
+        """Move every axis in one update, so a game never sees half of a new position."""
+        channels, now = tuple(channels[:len(self.AXES)]), time.monotonic()
+        if channels == self.last and now < self.repeat_at:
+            return
+        # Repeat it now and then, so a game opened later sees where the sticks are.
+        self.last, self.repeat_at = channels, now + 0.5
+        for axis, value in zip(self.AXES, channels):
+            self.position[axis] = 1 + round(min(1.0, max(0.0, (value - LOW) / TRAVEL)) * 32767)
+        self.dll.UpdateVJD(1, ctypes.byref(self.position))
 
     def close(self):
         self.dll.RelinquishVJD(1)
+
+
+class SmoothFeed(threading.Thread):
+    """Passes readings to a joystick evenly, though the quad sends them in bunches."""
+
+    def __init__(self, joystick):
+        super().__init__(daemon=True)
+        self.joystick, self.stopping = joystick, threading.Event()
+        self.lock, self.waiting, self.arrived = threading.Lock(), deque(), 0.0
+        self.start()
+
+    def feed(self, readings):
+        """Spread these over the time until the next bunch is due."""
+        now = time.perf_counter()
+        with self.lock:
+            until_next = min(0.02, now - self.arrived)
+            self.arrived = now
+            late = [channels for _, channels in self.waiting][-len(readings):]
+            readings = late + list(readings)
+            self.waiting = deque((now + until_next * n / len(readings), channels)
+                                 for n, channels in enumerate(readings))
+
+    def run(self):
+        while not self.stopping.is_set():
+            with self.lock:
+                due = self.waiting[0][0] if self.waiting else math.inf
+                channels = self.waiting.popleft()[1] if due <= time.perf_counter() else None
+            if channels:
+                self.joystick.send(channels)
+            else:
+                time.sleep(max(0.0, min(0.001, due - time.perf_counter())))
+
+    def close(self):
+        self.stopping.set()
+        self.join()
+        self.joystick.close()
 
 
 # ------------------------------------------------- reading in the background
@@ -400,7 +487,7 @@ class Monitor(threading.Thread):
             self.drops = self.usb_drops = self.restarts = 0
             self.menus = self.menu_restarts = 0
             self.watched = 0.0
-            self.log = deque(maxlen=2_000_000)
+            self.log = deque(maxlen=1_000_000)  # over 15 minutes at full speed
             # each column: [slot number, "", "link" or "usb" if lost, [low, high, jumped] per stick]
             self.columns = deque(maxlen=self.COLUMNS)
 
@@ -482,6 +569,7 @@ class Monitor(threading.Thread):
                 and not self.menus)  # saving would also save anything the sticks changed in the menu
 
     def speed_up(self, quad):
+        time.sleep(0.3)  # let it finish answering what we have already asked
         saved = quad.read_faster()
         self.faster_failed = not saved
         if saved is not None:
@@ -494,7 +582,7 @@ class Monitor(threading.Thread):
         self.usb_drops += not planned
         with self.lock:
             if self.joystick:
-                self.joystick.send((CENTRE, CENTRE, CENTRE, LOW))  # don't leave a sim turning
+                self.joystick.feed([(CENTRE, CENTRE, CENTRE, LOW)])  # don't leave a sim turning
         self.close_quietly(quad)
         if planned:
             self.stopping.wait(1)  # don't catch it just before it goes
@@ -534,53 +622,78 @@ class Monitor(threading.Thread):
 
     def log_event(self, name):
         self.log.append((time.perf_counter() - self.start_time, name,
-                         self.lost, self.rssi, (), (0,) * len(STICKS)))
+                         self.lost, self.rssi, (), NO_JUMPS))
 
     def poll(self, quad):
-        start, previous = self.start_time, time.perf_counter()
-        next_status, recent, misses = 0.0, deque(), 0
+        """Keep several requests waiting at the quad.
+
+        Many flight controllers only send over USB every 5 ms. Asking for one
+        reading at a time would get one per send, so 200 a second at the most.
+        """
+        previous = time.perf_counter()
+        next_status, recent, silences = 0.0, deque(), 0
+        waiting = after_status = 0  # readings asked for in all, and since the last status request
         while not self.stopping.is_set():
             if self.go_faster.is_set():
                 self.go_faster.clear()
                 self.speed_up(quad)
-            if not misses and time.perf_counter() >= next_status:
+                waiting = 0
+            requests = []
+            if time.perf_counter() >= next_status:
                 next_status = time.perf_counter() + 0.2
-                flags = arming_flags(quad.ask(MSP_STATUS_EX))
-                if flags is None:  # no answer says nothing about the link or the menu
-                    lost, menu = self.lost, self.menu
-                else:
-                    lost, menu = bool(flags & RX_LOST_FLAGS), bool(flags & MENU_FLAG)
-                if menu and flags is not None:
-                    self.menu_seen = time.perf_counter()
-                if menu != self.menu:
-                    self.menus += menu
-                    with self.lock:
-                        self.log_event("menu_opened" if menu else "menu_closed")
-                self.menu = menu
-                analog = quad.ask(MSP_ANALOG)
-                if analog and len(analog) >= 5:
-                    self.rssi = struct.unpack_from("<H", analog, 3)[0] * 100 // 1023
-                if lost and not self.lost:
-                    self.drops += 1
-                self.lost = lost
-            reply = quad.ask(MSP_RC)
-            now = time.perf_counter()
-            if not reply or len(reply) < 8:
-                misses += 1
-                if misses >= 2:
+                requests, after_status = [MSP_STATUS_EX, MSP_ANALOG], 0
+            more = max(0, min(24, max(4, self.rate // 40)) - waiting)
+            waiting += more
+            after_status += more
+            requests += [MSP_RC] * more
+            if requests:
+                quad.send(requests)
+            answers = quad.receive()
+            if not answers:
+                silences, waiting = silences + 1, 0
+                if silences >= 3:
                     raise UsbLost
                 continue
-            misses = 0
-            channels = struct.unpack(f"<{len(reply) // 2}H", reply[:len(reply) // 2 * 2])
-            recent.append(now)
-            while recent[0] < now - 1:
+            silences, readings = 0, []
+            for command, payload in answers:
+                if command == MSP_RC:
+                    waiting = max(0, waiting - 1)
+                    if payload and len(payload) >= 8:
+                        readings.append(array.array("H", payload[:len(payload) // 2 * 2]))
+                elif command == MSP_STATUS_EX:
+                    waiting = min(waiting, after_status)  # any older request got lost
+                    self.read_status(payload)
+                elif command == MSP_ANALOG and payload and len(payload) >= 5:
+                    self.rssi = struct.unpack_from("<H", payload, 3)[0] * 100 // 1023
+            if not readings:
+                continue
+            now = time.perf_counter()
+            gap = (now - previous) / len(readings)  # they were taken evenly since the last bunch
+            recent.append((now, len(readings)))
+            while recent[0][0] < now - 1:
                 recent.popleft()
-            self.rate = len(recent)
+            self.rate = sum(count for _, count in recent)
             with self.lock:
-                self.record(now - start, now - previous, channels)
+                for n, channels in enumerate(readings, 1):
+                    self.record(previous + gap * n - self.start_time, gap, channels)
                 if self.joystick:
-                    self.joystick.send(channels)
+                    self.joystick.feed(readings)
             previous = now
+
+    def read_status(self, payload):
+        flags = arming_flags(payload)
+        if flags is None:
+            return  # no answer says nothing about the link or the menu
+        lost, menu = bool(flags & RX_LOST_FLAGS), bool(flags & MENU_FLAG)
+        if menu:
+            self.menu_seen = time.perf_counter()
+        if menu != self.menu:
+            self.menus += menu
+            with self.lock:
+                self.log_event("menu_opened" if menu else "menu_closed")
+        self.menu = menu
+        self.drops += lost and not self.lost
+        self.lost = lost
 
     def record(self, when, gap, channels):
         self.channels = channels
@@ -609,13 +722,13 @@ class Monitor(threading.Thread):
                 self.jumps[i] += 1
                 self.largest[i] = max(self.largest[i], size)
                 cell[2] = True
-        self.log.append((when, "", self.lost, self.rssi, channels, tuple(found)))
+        self.log.append((when, "", self.lost, self.rssi, channels, tuple(found) if any(found) else NO_JUMPS))
 
     def set_joystick(self, joystick):
         with self.lock:
-            old, self.joystick = self.joystick, joystick
-            if old:
-                old.close()
+            old, self.joystick = self.joystick, joystick and SmoothFeed(joystick)
+        if old:
+            old.close()
 
     def save(self, path):
         with self.lock:
@@ -955,10 +1068,23 @@ class App:
         self.root.destroy()
 
 
+def keep_up_behind_games():
+    """Windows slows down programs hidden behind a full-screen game. Ask it not to."""
+    kernel = ctypes.windll.kernel32
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    this = ctypes.c_void_p(kernel.GetCurrentProcess())
+    slow_cpu, coarse_timers = 1, 4
+    state = (ctypes.c_uint32 * 3)(1, slow_cpu | coarse_timers, 0)  # version, what to set, all off
+    kernel.SetProcessInformation(this, 4, ctypes.byref(state), ctypes.sizeof(state))
+    kernel.SetPriorityClass(this, 0x8000)  # just above normal
+
+
 def main():
+    sys.setswitchinterval(0.0005)  # drawing the window mustn't hold up the joystick
     if WINDOWS:
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            keep_up_behind_games()
         except (AttributeError, OSError):
             pass
     root = tk.Tk()

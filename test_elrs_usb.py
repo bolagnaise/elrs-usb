@@ -145,7 +145,10 @@ class FakeQuad(threading.Thread):
             checksum = 0
             for byte in frame:
                 checksum ^= byte
-            os.write(self.master, b"boot noise$M>" + frame + bytes([checksum]))
+            self.reply(b"boot noise$M>" + frame + bytes([checksum]))
+
+    def reply(self, data):
+        os.write(self.master, data)
 
     def command_line(self):
         """Echoes and answers as Betaflight's command line does, then restarts."""
@@ -183,6 +186,65 @@ class FakeQuad(threading.Thread):
         self.reads += 1
         yaw = 1560 if self.reads % 50 == 0 else 1500
         return struct.pack("<16H", 1500, 1500, yaw, 1000, *[1800] * 12)
+
+
+class BunchingQuad(FakeQuad):
+    """Answers once a millisecond but only sends every 5 ms, like most newer flight controllers."""
+
+    def __init__(self):
+        super().__init__()
+        self.begun, self.unsent, self.answered = time.perf_counter(), b"", 0
+        threading.Thread(target=self.flush, daemon=True).start()
+
+    def flush(self):
+        while True:
+            time.sleep(0.005)
+            data, self.unsent = self.unsent, b""
+            if data:
+                os.write(self.master, data)
+
+    def reply(self, data):
+        self.unsent += data
+
+    def answer(self, command, payload):
+        if command != elrs_usb.MSP_RC:
+            return super().answer(command, payload)
+        self.answered = max(self.answered + 0.001, time.perf_counter() - 0.005)
+        time.sleep(max(0, self.answered - time.perf_counter()))
+        packet = int((time.perf_counter() - self.begun) * 500)  # a 500 Hz radio link
+        return struct.pack("<16H", 1200 + packet % 600, *[1500] * 15)
+
+
+class Joystick:
+    def __init__(self):
+        self.seen, self.closed = [], False
+
+    def send(self, channels):
+        self.seen.append((time.perf_counter(), channels[0]))
+
+    def close(self):
+        self.closed = True
+
+
+class FullSpeed(unittest.TestCase):
+    def test_a_quad_that_sends_in_bunches_still_gives_every_packet(self):
+        quad, joystick = BunchingQuad(), Joystick()
+        quad.start()
+        monitor = Monitor(quad.port)
+        monitor.start()
+        monitor.set_joystick(joystick)
+        time.sleep(5)
+        self.assertEqual(monitor.state, "running", monitor.message)
+        self.assertGreater(monitor.rate, 500)  # one at a time would give 200
+        monitor.stopping.set()
+        monitor.join(2)
+        self.assertTrue(joystick.closed)
+        end = joystick.seen[-1][0]
+        last = [(when, value) for when, value in joystick.seen if when > end - 2]
+        moves = [when for (_, before), (when, value) in zip(last, last[1:]) if value != before]
+        self.assertGreater(len(moves) / 2, 350)
+        waits = sorted(after - before for before, after in zip(moves, moves[1:]))
+        self.assertLess(waits[len(waits) * 9 // 10], 0.0045)  # evenly, not in bunches 5 ms apart
 
 
 class EndToEnd(unittest.TestCase):
@@ -264,9 +326,10 @@ class EndToEnd(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(monitor.state, "running")
         monitor.go_faster.set()
-        time.sleep(0.3)
-        self.assertEqual(monitor.state, "restarting")
         deadline = time.monotonic() + 10
+        while monitor.state != "restarting" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(monitor.state, "restarting")
         while monitor.state != "running" and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertEqual(monitor.state, "running")

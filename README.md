@@ -50,7 +50,7 @@ A false jump is a reading that leaps away and comes back within 35 ms, which is 
 
 Betaflight answers about 100 times a second by default. A 500 Hz ExpressLRS link sends five packets in that time, so a jump lasting one packet can be missed, and a sim feels less smooth.
 
-When ELRS USB sees that slow default, it offers to speed the drone up. If you say yes, it sets `serial_update_rate_hz = 1000`, saves and restarts the drone. You only do this once per drone. The top right corner shows how many readings a second you get.
+When ELRS USB sees that slow default, it offers to speed the drone up. If you say yes, it sets `serial_update_rate_hz = 1000`, saves and restarts the drone. You only do this once per drone. The top right corner shows how many readings a second you get. About 1000 is normal after that, which is enough to pass every packet of a 500 Hz link to your sim.
 
 To go back, enter this in the Betaflight CLI:
 
@@ -74,7 +74,7 @@ There are two ways. **Read [Stick commands](#stick-commands) first**, because fl
 3. Open ELRS USB and connect to the drone. The bottom of the window says when games can see it.
 4. In the simulator, choose **vJoy Device** and calibrate it.
 
-Leave ELRS USB open while you fly. For smoother control, say yes when it [offers to speed the drone up](#catch-more-jumps).
+Leave ELRS USB open while you fly. Some sims show the rate that stick updates arrive: with a 500 Hz link, expect around 500 while the sticks are moving. For smoother control, say yes when it [offers to speed the drone up](#catch-more-jumps).
 
 ### Windows, Mac or Linux, with Betaflight alone
 
@@ -85,7 +85,7 @@ set usb_hid_cdc = ON
 save
 ```
 
-Then unplug the drone, plug it in again and choose it in the simulator. ELRS USB doesn't need to be open. It updates with every radio packet, and Betaflight ignores stick commands in this mode while the flight battery is unplugged. Each stick has only 255 steps, and it stops while the drone is armed. If the CLI says the setting is unknown, your firmware doesn't include it.
+Then unplug the drone, plug it in again and choose it in the simulator. ELRS USB doesn't need to be open. It updates about 100 times a second, which is slower than ELRS USB, and Betaflight ignores stick commands in this mode while the flight battery is unplugged. Each stick has only 255 steps, and it stops while the drone is armed. If the CLI says the setting is unknown, your firmware doesn't include it.
 
 ## Stick commands
 
