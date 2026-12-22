@@ -193,7 +193,9 @@ class EndToEnd(unittest.TestCase):
             quad.menu = True
             time.sleep(0.4)
             self.assertTrue(monitor.menu)
-        quad.silent, quad.menu = True, False
+        quad.silent = True
+        time.sleep(0.2)  # let a reply already being written finish before the menu closes
+        quad.menu = False
         time.sleep(3)
         self.assertEqual(monitor.state, "usb_lost")
         if restart:
