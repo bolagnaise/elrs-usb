@@ -4,3 +4,5 @@ dist/
 *.spec
 *.csv
 .venv/
+vJoySetup.exe
+*-Setup.exe

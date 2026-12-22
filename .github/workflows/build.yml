@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: windows-latest, file: ELRS-USB-Windows.exe}
+          - {os: windows-latest, file: ELRS-USB-Windows-Portable.exe}
           - {os: macos-14, file: ELRS-USB-Mac-AppleSilicon.zip}
           - {os: macos-15-intel, file: ELRS-USB-Mac-Intel.zip}
           - {os: ubuntu-22.04, file: ELRS-USB-Linux.tar.gz}
@@ -80,10 +80,40 @@ jobs:
           kill $app
           tar -czf ${{ matrix.file }} -C dist ELRS-USB
 
+      - name: Build the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VJOY_URL: https://github.com/BrunnerInnovation/vJoy/releases/download/v2.2.2.0/vJoySetup_v2.2.2.0_Win10_Win11.exe
+          VJOY_SHA256: ef569a3105cd301b89580f18f60c66b339e95296acf2c0dfcaf4b4bbf8ab68fe
+        run: |
+          Invoke-WebRequest $env:VJOY_URL -OutFile vJoySetup.exe
+          if ((Get-FileHash vJoySetup.exe).Hash -ne $env:VJOY_SHA256) { throw "vJoySetup.exe is not the expected file" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item ${{ matrix.file }} dist/ELRS-USB.exe
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $version = "${{ needs.version.outputs.tag }}".TrimStart("v")
+          & $iscc "/DVersion=$version" windows\installer.iss
+          if ($LASTEXITCODE) { throw "The installer didn't build" }
+      - name: Install it and drive the joystick
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $setup = Start-Process ./ELRS-USB-Windows-Setup.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log" -PassThru -Wait
+          Get-Content setup.log -Tail 25
+          if ($setup.ExitCode) { throw "Setup failed with code $($setup.ExitCode)" }
+          if (-not (Test-Path "$env:ProgramFiles\ELRS USB\ELRS-USB.exe")) { throw "ELRS USB was not installed" }
+          python windows/check_vjoy.py
+          if ($LASTEXITCODE) { throw "The virtual joystick doesn't work" }
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.file }}
-          path: ${{ matrix.file }}
+          path: |
+            ${{ matrix.file }}
+            ELRS-USB-Windows-Setup.exe
 
   release:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.version.outputs.new == 'true'

@@ -1,73 +1,52 @@
 # ELRS USB
 
-See the stick positions your quad **really receives** over ExpressLRS. Plug the quad into USB, turn your radio on, and ELRS USB draws every stick live, marks each false jump in red and tells you which stick is jittering. It can also pass the sticks to a simulator, so your quad becomes the receiver.
+**Use your drone as an ExpressLRS receiver for your computer.** Fly simulators through it, or check whether your sticks are jittering.
 
-![ELRS USB showing yaw jitter](screenshot.png)
+If your radio is already linked to your drone, plug the drone into USB and choose its port. You don't need another receiver.
+
+![ELRS USB finding jitter on the yaw stick](docs/jitter.png)
+
+- **See your sticks** as the drone really receives them over ExpressLRS.
+- **Find jitter.** Every false jump is marked in red, with a count for each stick.
+- **Find dropouts.** It tells a lost radio link from a USB dropout, and tells you if the drone restarted.
+- **Fly simulators.** Games see your drone as a controller.
+
+Works on Windows, Mac and Linux, with any drone running Betaflight.
+
+## Quick start
+
+1. **[Download it](https://github.com/bolagnaise/elrs-usb/releases/latest)** for your computer.
+2. **Take the props off** and leave the flight battery unplugged.
+3. Turn on your radio and plug the drone into USB. Close Betaflight Configurator.
+4. Open ELRS USB, choose the drone's port and press **Connect**.
+
+That's it: move a stick and you'll see it. If you don't have a drone to hand, choose **Demo** in the port list.
 
 ## Download
 
-Get the file for your computer from the [latest release](https://github.com/bolagnaise/elrs-usb/releases/latest). There is nothing to install.
-
 | Computer | File | First time you open it |
 | --- | --- | --- |
-| Windows | `ELRS-USB-Windows.exe` | If Windows warns you, choose **More info**, then **Run anyway**. |
-| Mac with Apple silicon | `ELRS-USB-Mac-AppleSilicon.zip` | Unzip and open it. When macOS blocks it, go to **System Settings > Privacy & Security** and choose **Open Anyway**. |
-| Mac with Intel | `ELRS-USB-Mac-Intel.zip` | Same as above. |
-| Linux (x86-64) | `ELRS-USB-Linux.tar.gz` | Unpack it and run `./ELRS-USB`. See [Linux](#linux). |
+| **Windows** | `ELRS-USB-Windows-Setup.exe` | Installs the program and the vJoy driver that lets games see your drone. If Windows warns you, choose **More info**, then **Run anyway**. |
+| Windows, no install | `ELRS-USB-Windows-Portable.exe` | Just the program, without the driver. |
+| **Mac** with Apple silicon | `ELRS-USB-Mac-AppleSilicon.zip` | Unzip and open it. When macOS blocks it, go to **System Settings > Privacy & Security** and choose **Open Anyway**. |
+| **Mac** with Intel | `ELRS-USB-Mac-Intel.zip` | Same as above. |
+| **Linux** (x86-64) | `ELRS-USB-Linux.tar.gz` | Unpack it and run `./ELRS-USB`. See [Linux setup](#linux-setup). |
 
 The warnings appear because the program isn't code-signed.
 
-You need a quad running Betaflight, with an ExpressLRS receiver bound to your radio.
+## Check your sticks for jitter
 
-### Linux
+Move **one stick at a time**, slowly, from end to end. The headline sums up the result, and turns green once every stick has been tested without a jump.
 
-Linux may not let you use the quad's port at first. On Debian and Ubuntu, run `sudo usermod -aG dialout $USER`, then log out and back in. On Arch the group is `uucp`.
+![A clean result](docs/clean.png)
 
-To let ELRS USB check that the radio on USB is the one your quad hears, it also needs to read the radio:
+A false jump is a reading that leaps away and comes back within 35 ms, which is faster than a hand can move. The swinging you get when a stick springs back to centre is left out, so for about a second after you let go, small jumps near centre aren't counted.
 
-```
-echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="4f54", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-edgetx.rules
-sudo udevadm control --reload
-```
+**If you see jumps,** plug the radio in by itself as a USB joystick and look at the same stick in your system's game controller settings. Jumps in both places point to the radio's gimbal or wiring. Jumps only through the drone point to the radio link or receiver.
 
-Then plug the radio in again. Without this you still see the radio's name.
+**Save log…** writes every reading to a CSV file.
 
-## Test your sticks
-
-1. **Take the props off** and leave the flight battery unplugged.
-2. Plug the quad into USB and close Betaflight Configurator.
-3. Turn on your radio. If the program says there is no radio link, your receiver may not get power from USB on this quad.
-4. Pick the quad's port and press **Connect**.
-5. Move **one stick at a time**, slowly, from end to end. Don't stir all the sticks together: see [Stick commands](#stick-commands).
-
-The line at the top sums up the result. **Save log…** writes every reading to a CSV file. No quad to hand? Choose **Demo** in the list to see what jitter looks like.
-
-A false jump is a reading that leaps away and comes back within 35 ms, which is faster than a hand can move. The swinging you get when a stick springs back to centre is left out, so for about a second after you let go, small jumps near centre aren't counted. Slow, steady movement gives the best test. If you see jumps here, try the radio alone as a USB joystick too. Jumps in both places point to the radio's gimbal or wiring; jumps only here point to the radio link or receiver.
-
-## Stick commands
-
-**While a quad is disarmed, Betaflight treats some stick positions as commands.** The best known is throttle in the middle, yaw left and pitch up, which opens the on-screen menu. After that your sticks move around the menu, where they can change settings, save them and restart the quad. Other positions calibrate sensors or change profiles and the video channel. Blocking arming doesn't stop any of this.
-
-This matters most in a simulator, where you use every stick at once. Before you fly one:
-
-1. In Betaflight Configurator, save a backup of your settings.
-2. Open the **Modes** tab, find **Stick Commands Disable**, and add a range on a switch.
-3. Save, then flip that switch on whenever the quad is your sim receiver.
-
-ELRS USB warns you when the menu is open. If that happens, stop moving the sticks and unplug the quad, which leaves the menu without saving. If a menu may have saved something, compare the settings with your backup before you fly.
-
-### If something drops out
-
-- **Red band, "The quad isn't hearing your radio":** the ExpressLRS link was lost. The USB connection is fine.
-- **Amber band, "USB dropped out":** the computer lost the quad. ELRS USB reconnects by itself, then tells you whether the quad kept running (suspect the cable, socket or USB port) or restarted (suspect its power, or the menu above). When a quad restarts, a receiver powered by it loses the radio link too.
-
-### Which radio is it?
-
-Plug an EdgeTX or OpenTX radio into USB as well, choose **USB Joystick** on it, and ELRS USB shows its name. Move a stick and it also tells you whether that is the radio your quad is hearing. ExpressLRS doesn't send the radio's model over the air, so it can't be named from the quad alone.
-
-ELRS USB doesn't change any settings itself, but your sticks can: see below. While connected, it asks the quad to refuse to arm, and it lifts that when you disconnect. If the program is closed by force, unplug the quad to clear it.
-
-## Catch more jumps
+### Catch more jumps
 
 Betaflight answers about 100 times a second by default. A 500 Hz ExpressLRS link sends five packets in that time, so a jump lasting one packet can be missed. To read faster, enter this in the Betaflight CLI:
 
@@ -78,18 +57,78 @@ save
 
 The top right corner shows how many readings a second you get. Set it back to `100` when you have finished testing.
 
-## Fly a simulator with your quad
+### Which radio is it?
 
-**With Betaflight alone (try this first).** This works on Windows, Mac and Linux. Many flight controllers can act as a USB joystick themselves, with no extra program and updating with every radio packet. In the CLI, enter:
+Plug an EdgeTX or OpenTX radio into USB as well, choose **USB Joystick** on it, and ELRS USB shows its name. Move a stick and it also tells you whether that is the radio your drone is hearing. ExpressLRS doesn't send the radio's model over the air, so it can't be named from the drone alone.
+
+## Fly a simulator
+
+There are two ways. **Read [Stick commands](#stick-commands) first**, because flying a sim through a drone can change the drone's settings.
+
+### Windows, with ELRS USB
+
+1. Install with `ELRS-USB-Windows-Setup.exe` and keep the vJoy driver ticked.
+2. [Turn off stick commands](#stick-commands) on the drone.
+3. Connect to the drone and tick **Use as joystick for sims (vJoy)**.
+4. In the simulator, choose **vJoy Device** and calibrate it.
+
+Leave ELRS USB open while you fly. For smoother control, [raise the reading rate](#catch-more-jumps) too.
+
+### Windows, Mac or Linux, with Betaflight alone
+
+Many flight controllers can act as a USB joystick themselves. In the Betaflight CLI, enter:
 
 ```
 set usb_hid_cdc = ON
 save
 ```
 
-Then unplug the quad and plug it in again. In this mode Betaflight also ignores [stick commands](#stick-commands), as long as the flight battery is unplugged. Each stick has only 255 steps, and it stops while the quad is armed. If the CLI says the setting is unknown, your firmware doesn't include it.
+Then unplug the drone, plug it in again and choose it in the simulator. ELRS USB doesn't need to be open. It updates with every radio packet, and Betaflight ignores stick commands in this mode while the flight battery is unplugged. Each stick has only 255 steps, and it stops while the drone is armed. If the CLI says the setting is unknown, your firmware doesn't include it.
 
-**With ELRS USB (Windows only).** Turn off [stick commands](#stick-commands) first. Install [vJoy](https://github.com/BrunnerInnovation/vJoy/releases), connect to the quad, tick **Use as joystick for sims** and choose *vJoy Device* in the simulator. Sticks keep their full resolution, but arrive at the reading rate above, so do the CLI step there first.
+## Stick commands
+
+**While a drone is disarmed, Betaflight treats some stick positions as commands.** The best known is throttle in the middle, yaw left and pitch up, which opens the on-screen menu. After that your sticks move around the menu, where they can change settings, save them and restart the drone. Other positions calibrate sensors or change profiles and the video channel. Blocking arming doesn't stop any of this.
+
+This matters most in a simulator, where you use every stick at once. Before you fly one through ELRS USB:
+
+1. In Betaflight Configurator, save a backup of your settings.
+2. Open the **Modes** tab, find **Stick Commands Disable**, and add a range on a switch.
+3. Save, then flip that switch on whenever the drone is your sim receiver.
+
+ELRS USB warns you when the menu is open:
+
+![The menu warning](docs/menu.png)
+
+If that happens, stop moving the sticks and unplug the drone, which leaves the menu without saving. If the menu may have saved something, compare the settings with your backup before you fly.
+
+## If something goes wrong
+
+![A USB dropout, shown in amber](docs/usb.png)
+
+| What you see | What it means |
+| --- | --- |
+| Red band, "The quad isn't hearing your radio" | The ExpressLRS link was lost, or the radio is off. Some drones don't power the receiver from USB. |
+| Amber band, "USB dropped out" | The computer lost the drone. ELRS USB reconnects by itself, then says whether the drone kept running (suspect the cable or USB port) or restarted (suspect its power, or the [menu](#stick-commands)). |
+| "No flight controller answered on this port" | It's the wrong port, or the drone isn't running Betaflight. |
+| "Another program is using this port" | Close Betaflight Configurator. |
+| "The vJoy driver isn't installed" | Run `ELRS-USB-Windows-Setup.exe`. |
+
+### Linux setup
+
+Linux may not let you use the drone's port at first. On Debian and Ubuntu, run `sudo usermod -aG dialout $USER`, then log out and back in. On Arch the group is `uucp`.
+
+To let ELRS USB check that the radio on USB is the one your drone hears, it also needs to read the radio:
+
+```
+echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="4f54", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-edgetx.rules
+sudo udevadm control --reload
+```
+
+Then plug the radio in again. Without this you still see the radio's name.
+
+## What it does to your drone
+
+ELRS USB reads the sticks, link status and signal strength. It doesn't change any settings itself, but your sticks can: see [Stick commands](#stick-commands). While connected, it asks the drone to refuse to arm, and it lifts that when you disconnect. If the program is closed by force, unplug the drone to clear it.
 
 ## Run from source
 
@@ -98,4 +137,10 @@ pip install -r requirements.txt
 python elrs_usb.py
 ```
 
-`python -m unittest` runs the tests against a simulated quad (Linux or macOS).
+`python -m unittest` runs the tests against a simulated drone (Linux or Mac).
+
+## Credits
+
+The Windows installer includes the [vJoy](https://github.com/BrunnerInnovation/vJoy) driver by Shaul Eizikovich, in the build signed by Brunner Elektronik AG. It's used under the [MIT licence](windows/vJoy-LICENSE.txt).
+
+ELRS USB isn't affiliated with ExpressLRS or Betaflight. The screenshots use the built-in demo or simulated data.

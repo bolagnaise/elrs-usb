@@ -79,6 +79,13 @@ class Jumps(unittest.TestCase):
 
 
 class RadioOnUsb(unittest.TestCase):
+    @unittest.skipUnless(elrs_usb.hid, "needs hidapi")
+    def test_no_radio_has_no_name(self):
+        radio = Radio()
+        radio.start()
+        time.sleep(0.5)
+        self.assertEqual(radio.model, "")
+
     def test_decode(self):
         report = bytes(3) + struct.pack("<8H", 0, 1024, 2048, 1024, 0, 0, 0, 0)
         self.assertEqual(Radio.decode(report)[:4], (988, 1500, 2012, 1500))
@@ -158,7 +165,9 @@ class EndToEnd(unittest.TestCase):
         quad.start()
         monitor = Monitor(quad.port)
         monitor.start()
-        time.sleep(2)
+        deadline = time.monotonic() + 20  # a busy computer reads slowly
+        while monitor.jumps[2] <= 2 and time.monotonic() < deadline:
+            time.sleep(0.1)
         self.assertEqual(monitor.state, "running", monitor.message)
         self.assertGreater(monitor.jumps[2], 2)
         self.assertEqual([monitor.jumps[i] for i in (0, 1, 3)], [0, 0, 0])

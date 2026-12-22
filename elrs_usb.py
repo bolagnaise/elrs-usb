@@ -14,8 +14,9 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from collections import deque
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import serial
 from serial.tools import list_ports
@@ -43,6 +44,7 @@ MSP_BLOCK_FLAG = 1 << 16  # set by MSP_SET_ARMING_DISABLED, forgotten when the q
 FLIGHT_CONTROLLER_VIDS = {0x0483, 0x2E3C, 0x28E9, 0x314B}  # ST, Artery, GD, APM
 
 DEMO = "Demo (no quad needed)"
+DOWNLOADS = "https://github.com/bolagnaise/elrs-usb/releases/latest"
 
 
 # ---------------------------------------------------------------- the quad
@@ -229,14 +231,15 @@ class Radio(threading.Thread):
 
     def __init__(self):
         super().__init__(daemon=True)
-        self.name, self.channels = "", None
+        self.model, self.channels = "", None
 
     def run(self):
         while hid:
             device = None
             try:
                 found = next(iter(hid.enumerate(self.VID, self.PID)), None)
-                self.name = found and (found["product_string"] or "EdgeTX radio").strip().removesuffix(" Joystick")
+                self.model = ((found["product_string"] or "EdgeTX radio").strip().removesuffix(" Joystick")
+                              if found else "")
                 if found and self.can_share():
                     device = hid.device()
                     device.open_path(found["path"])
@@ -291,6 +294,10 @@ def same_radio(history):
 
 # ------------------------------------------------------ joystick for sims
 
+class VJoyMissing(RuntimeError):
+    pass
+
+
 class VJoy:
     """Virtual joystick 1 of the separately installed vJoy driver."""
 
@@ -303,7 +310,7 @@ class VJoy:
                  os.path.join(folder, "vJoyInterface.dll")]
         path = next((name for name in names if os.path.exists(name)), None)
         if not path:
-            raise RuntimeError("vJoy isn't installed. See the README for the download.")
+            raise VJoyMissing("The vJoy driver isn't installed.")
         self.dll = ctypes.CDLL(path)
         if not self.dll.vJoyEnabled():
             raise RuntimeError("vJoy is installed but turned off.")
@@ -613,8 +620,9 @@ class App:
 
         self.verdict = tk.Label(root, bg=BG, fg=TEXT, anchor="w", font=(FONT, 15, "bold"), padx=14)
         self.verdict.pack(fill="x", pady=(6, 0))
-        self.hint = tk.Label(root, bg=BG, fg=DIM, anchor="w", font=(FONT, 10), padx=14)
+        self.hint = tk.Label(root, bg=BG, fg=DIM, anchor="w", justify="left", font=(FONT, 10), padx=14)
         self.hint.pack(fill="x", pady=(0, 6))
+        self.hint.bind("<Configure>", lambda event: self.hint.config(wraplength=event.width - 28))
 
         bottom = ttk.Frame(root, padding=(14, 6, 14, 12))
         bottom.pack(side="bottom", fill="x")
@@ -670,6 +678,13 @@ class App:
             if self.joystick_on.get():
                 self.say("Pick \"vJoy Device\" in your sim. First turn off Betaflight's stick commands, "
                          "or flying can change the quad's settings: see the README.")
+        except VJoyMissing as error:
+            self.joystick_on.set(False)
+            self.say(f"{error} Run ELRS-USB-Windows-Setup.exe to add it.")
+            if messagebox.askyesno("vJoy driver needed", "Games can't see your drone yet, because the vJoy "
+                                   "driver isn't installed.\n\nELRS-USB-Windows-Setup.exe installs it for you. "
+                                   "Open the download page?"):
+                webbrowser.open(DOWNLOADS)
         except (RuntimeError, OSError) as error:
             self.joystick_on.set(False)
             self.say(str(error))
@@ -695,7 +710,7 @@ class App:
         self.note, self.note_until = text, time.monotonic() + 8
 
     def describe_radio(self):
-        name, channels, monitor = self.radio.name, self.radio.channels, self.monitor
+        name, channels, monitor = self.radio.model, self.radio.channels, self.monitor
         if not name:
             self.pairs.clear()
             self.linked = None
